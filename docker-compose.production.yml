@@ -1,0 +1,44 @@
+# Production compose — dùng khi tự vận hành bằng docker compose thay vì Coolify.
+# (Trên Coolify: tạo app từ Dockerfile + database service riêng, xem
+#  docs/deployment-coolify.md.)
+#
+#   cp .env.example .env   # điền DATABASE_URL nội bộ + AUTH_SECRET thật
+#   docker compose -f docker-compose.production.yml up -d --build
+services:
+  app:
+    build: .
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://postgres:${POSTGRES_PASSWORD:?set in .env}@postgres:5432/tender
+      AUTH_SECRET: ${AUTH_SECRET:?set in .env}
+      RUN_MIGRATIONS: "1"
+      APP_BASE_URL: ${APP_BASE_URL:-http://localhost:3000}
+      SESSION_TTL_HOURS: "168"
+      BUSINESS_TIMEZONE: Asia/Ho_Chi_Minh
+      DEFAULT_CURRENCY: VND
+    ports:
+      - "3000:3000"
+    volumes:
+      - document_storage:/app/storage
+
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set in .env}
+      POSTGRES_DB: tender
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  postgres_data:
+  document_storage:

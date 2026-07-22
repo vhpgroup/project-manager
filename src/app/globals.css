@@ -1,0 +1,148 @@
+@import "tailwindcss";
+
+/**
+ * Microsoft Fluent 2 design tokens.
+ * Strategy: remap Tailwind's palette/radius/shadow tokens to Fluent values so
+ * the WHOLE app adopts the Fluent look — then components refine the details.
+ */
+@theme {
+  /* Type ramp — Segoe UI first (Fluent), high-quality fallbacks elsewhere */
+  --font-sans:
+    "Segoe UI", "Segoe UI Variable Text", -apple-system, BlinkMacSystemFont,
+    "Selawik", Roboto, "Helvetica Neue", Arial, sans-serif;
+
+  /* Brand ramp (Fluent communication blue) */
+  --color-brand: #0f6cbd;
+  --color-brand-hover: #115ea3;
+  --color-brand-pressed: #0e4775;
+  --color-brand-tint: #ebf3fc;
+  --color-brand-stroke: #a9cff0;
+
+  /* Map blue-* (used across the app) onto the Fluent brand ramp */
+  --color-blue-50: #ebf3fc;
+  --color-blue-100: #cfe4fa;
+  --color-blue-200: #a9cff0;
+  --color-blue-400: #4f90d1;
+  --color-blue-500: #2886de;
+  --color-blue-600: #0f6cbd;
+  --color-blue-700: #115ea3;
+  --color-blue-800: #0e4775;
+
+  /* Fluent neutral greys (slate-* is the app's neutral) */
+  --color-slate-50: #fafafa;
+  --color-slate-100: #f5f5f5;
+  --color-slate-200: #e0e0e0;
+  --color-slate-300: #d1d1d1;
+  --color-slate-400: #949494;
+  --color-slate-500: #707070;
+  --color-slate-600: #616161;
+  --color-slate-700: #424242;
+  --color-slate-800: #292929;
+  --color-slate-900: #242424;
+  --color-slate-950: #1a1a1a;
+
+  /* Semantic: success (Fluent green) */
+  --color-emerald-50: #f1faf1;
+  --color-emerald-100: #dff6dd;
+  --color-emerald-200: #9fd89f;
+  --color-emerald-500: #107c10;
+  --color-emerald-600: #107c10;
+  --color-emerald-700: #0e700e;
+  --color-emerald-800: #094509;
+
+  /* Semantic: danger (Fluent red) */
+  --color-red-50: #fdf3f4;
+  --color-red-100: #f9d9dc;
+  --color-red-200: #eeacb2;
+  --color-red-500: #d13438;
+  --color-red-600: #c50f1f;
+  --color-red-700: #b10e1c;
+
+  /* Semantic: warning (Fluent orange) */
+  --color-amber-50: #fff9f5;
+  --color-amber-100: #fbe2d5;
+  --color-amber-200: #f4bfab;
+  --color-amber-500: #f7630c;
+  --color-amber-600: #da3b01;
+  --color-amber-700: #bc4b09;
+  --color-amber-800: #8a3707;
+
+  /* Extra hues occasionally used */
+  --color-orange-50: #fff9f5;
+  --color-orange-700: #bc4b09;
+  --color-violet-50: #f5f0ff;
+  --color-violet-700: #6b4de0;
+  --color-indigo-600: #4f52b2;
+
+  /* Fluent corner radii: controls 4px, surfaces 8px */
+  --radius-sm: 2px;
+  --radius-md: 4px;
+  --radius-lg: 4px;
+  --radius-xl: 8px;
+  --radius-2xl: 8px;
+  --radius-3xl: 12px;
+
+  /* Fluent elevation (shadow2 / shadow4 / shadow8 / shadow16 / shadow28) */
+  --shadow-2xs: 0 0 2px rgba(0, 0, 0, 0.12), 0 1px 2px rgba(0, 0, 0, 0.14);
+  --shadow-xs: 0 0 2px rgba(0, 0, 0, 0.12), 0 1px 2px rgba(0, 0, 0, 0.14);
+  --shadow-sm: 0 0 2px rgba(0, 0, 0, 0.12), 0 1px 2px rgba(0, 0, 0, 0.14);
+  --shadow-md: 0 0 2px rgba(0, 0, 0, 0.12), 0 2px 4px rgba(0, 0, 0, 0.14);
+  --shadow-lg: 0 0 2px rgba(0, 0, 0, 0.12), 0 4px 8px rgba(0, 0, 0, 0.14);
+  --shadow-xl: 0 0 2px rgba(0, 0, 0, 0.12), 0 8px 16px rgba(0, 0, 0, 0.14);
+  --shadow-2xl: 0 0 8px rgba(0, 0, 0, 0.12), 0 14px 28px rgba(0, 0, 0, 0.14);
+}
+
+:root {
+  --background: #f5f5f5; /* neutralBackground3 */
+  --foreground: #242424; /* neutralForeground1 */
+}
+
+html {
+  scroll-behavior: smooth;
+}
+
+body {
+  background: var(--background);
+  color: var(--foreground);
+  font-family: var(--font-sans);
+  font-feature-settings: "tnum";
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+}
+
+/* Tabular numerals keep money columns aligned */
+table {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Subtle scrollbars (wide tables, drawers) */
+*::-webkit-scrollbar {
+  height: 8px;
+  width: 8px;
+}
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+*::-webkit-scrollbar-thumb {
+  background: #d1d1d1;
+  border-radius: 8px;
+}
+*::-webkit-scrollbar-thumb:hover {
+  background: #949494;
+}
+
+/* Fluent focus indicator */
+:focus-visible {
+  outline: 2px solid #0f6cbd;
+  outline-offset: 1px;
+  border-radius: 4px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}

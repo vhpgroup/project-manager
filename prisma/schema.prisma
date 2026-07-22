@@ -1,0 +1,1496 @@
+// Tender Management System — database schema
+// Phase 0: organizations, users, RBAC, sessions, audit log.
+// Conventions:
+// - Table names: snake_case plural via @@map.
+// - All business data carries organizationId for future SaaS multi-tenancy.
+// - Money: NUMERIC(18,2); quantities: NUMERIC(18,3); tax rates: NUMERIC(5,2) (from Phase 1).
+// - No hard delete for confirmed financial documents (enforced at service layer from Phase 1).
+
+generator client {
+  provider = "prisma-client-js"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ============================================================
+// Organizations & users
+// ============================================================
+
+model Organization {
+  id        String   @id @default(cuid())
+  code      String   @unique
+  name      String
+  taxCode   String?
+  address   String?
+  isActive  Boolean  @default(true)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  users     User[]
+  auditLogs AuditLog[]
+  customers Customer[]
+  tenders   Tender[]
+
+  @@map("organizations")
+}
+
+model User {
+  id             String    @id @default(cuid())
+  organizationId String
+  email          String    @unique
+  passwordHash   String
+  fullName       String
+  phone          String?
+  isActive       Boolean   @default(true)
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  organization   Organization @relation(fields: [organizationId], references: [id])
+  roles          UserRole[]
+  sessions       Session[]
+  auditLogs      AuditLog[]
+  managedTenders Tender[]     @relation("TenderManager")
+
+  @@index([organizationId])
+  @@map("users")
+}
+
+// ============================================================
+// RBAC
+// ============================================================
+
+model Role {
+  id          String  @id @default(cuid())
+  code        String  @unique // ADMIN, DIRECTOR, PROJECT_MANAGER, PURCHASING, WAREHOUSE_DELIVERY, ACCOUNTANT, VIEWER
+  name        String
+  description String?
+  isSystem    Boolean @default(true)
+
+  permissions RolePermission[]
+  users       UserRole[]
+
+  @@map("roles")
+}
+
+model Permission {
+  id          String  @id @default(cuid())
+  code        String  @unique // e.g. "tender.read", "finance.read"
+  description String?
+
+  roles RolePermission[]
+
+  @@map("permissions")
+}
+
+model RolePermission {
+  roleId       String
+  permissionId String
+
+  role       Role       @relation(fields: [roleId], references: [id], onDelete: Cascade)
+  permission Permission @relation(fields: [permissionId], references: [id], onDelete: Cascade)
+
+  @@id([roleId, permissionId])
+  @@map("role_permissions")
+}
+
+model UserRole {
+  userId String
+  roleId String
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+  role Role @relation(fields: [roleId], references: [id], onDelete: Cascade)
+
+  @@id([userId, roleId])
+  @@map("user_roles")
+}
+
+// ============================================================
+// Sessions
+// ============================================================
+
+model Session {
+  id         String    @id @default(cuid())
+  // SHA-256 hex of the random session token; the raw token only lives in the user's cookie.
+  tokenHash  String    @unique
+  userId     String
+  expiresAt  DateTime
+  createdAt  DateTime  @default(now())
+  lastUsedAt DateTime  @default(now())
+  revokedAt  DateTime?
+  ip         String?
+  userAgent  String?
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([expiresAt])
+  @@map("sessions")
+}
+
+// ============================================================
+// Audit log
+// ============================================================
+
+model AuditLog {
+  id             String   @id @default(cuid())
+  organizationId String?
+  userId         String?
+  action         String // e.g. "auth.login", "user.create", "tender.confirm"
+  entityType     String // e.g. "User", "Tender"
+  entityId       String
+  before         Json? // changed fields only, sensitive keys masked
+  after          Json?
+  metadata       Json? // ip, userAgent, sessionId, extra context
+  createdAt      DateTime @default(now())
+
+  organization Organization? @relation(fields: [organizationId], references: [id])
+  user         User?         @relation(fields: [userId], references: [id])
+
+  @@index([organizationId, entityType, entityId])
+  @@index([organizationId, createdAt])
+  @@map("audit_logs")
+}
+
+// ============================================================
+// Shared business enums
+// ============================================================
+
+/// Document lifecycle: DRAFT documents are editable; CONFIRMED documents are
+/// immutable (fix mistakes via cancel / reversal / adjustment documents);
+/// CANCELLED documents keep their data for traceability. Enforced in services.
+enum DocumentStatus {
+  DRAFT
+  CONFIRMED
+  CANCELLED
+}
+
+// ============================================================
+// Partners: customers (Phase 1) — suppliers arrive in Phase 2
+// ============================================================
+
+model Customer {
+  id             String   @id @default(cuid())
+  organizationId String
+  code           String
+  name           String
+  taxCode        String?
+  address        String?
+  phone          String?
+  email          String?
+  notes          String?
+  isActive       Boolean  @default(true)
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  organization  Organization      @relation(fields: [organizationId], references: [id])
+  contacts      CustomerContact[]
+  tenders       Tender[]
+  salesInvoices SalesInvoice[]
+  receipts      Receipt[]
+  advances      Advance[]
+
+  @@unique([organizationId, code])
+  @@index([organizationId, name])
+  @@map("customers")
+}
+
+model CustomerContact {
+  id             String  @id @default(cuid())
+  organizationId String
+  customerId     String
+  fullName       String
+  position       String?
+  phone          String?
+  email          String?
+  notes          String?
+
+  customer Customer @relation(fields: [customerId], references: [id], onDelete: Cascade)
+
+  @@index([customerId])
+  @@map("customer_contacts")
+}
+
+// ============================================================
+// Tenders (won bids) and their line items
+// ============================================================
+
+/// Management status of the tender record itself. Operational statuses
+/// (ordering/receiving/delivery/acceptance/invoicing/debt) are DERIVED from
+/// confirmed transactions — never stored, never client-provided.
+enum TenderStatus {
+  ACTIVE
+  COMPLETED
+  CANCELLED
+}
+
+model Tender {
+  id                  String       @id @default(cuid())
+  organizationId      String
+  code                String // số gói thầu / mã nội bộ
+  name                String
+  description         String?
+  customerId          String
+  managerId           String? // người phụ trách
+  status              TenderStatus @default(ACTIVE)
+  awardDecisionNumber String? // số quyết định trúng thầu
+  awardDate           DateTime?
+  notes               String?
+  createdAt           DateTime     @default(now())
+  updatedAt           DateTime     @updatedAt
+
+  organization      Organization       @relation(fields: [organizationId], references: [id])
+  customer          Customer           @relation(fields: [customerId], references: [id])
+  manager           User?              @relation("TenderManager", fields: [managerId], references: [id])
+  lots              TenderLot[]
+  items             TenderItem[]
+  contracts         Contract[]
+  importBatches     ImportBatch[]
+  purchasePlans     PurchasePlan[]
+  movements         ItemMovement[]
+  deliveryPlans     DeliveryPlan[]
+  deliveryOrders    DeliveryOrder[]
+  customerReturns   CustomerReturn[]
+  acceptanceRecords AcceptanceRecord[]
+  salesInvoices     SalesInvoice[]
+  retentions        Retention[]
+  guarantees        Guarantee[]
+  advances          Advance[]
+  directCosts       DirectCost[]
+
+  @@unique([organizationId, code])
+  @@index([organizationId, customerId])
+  @@index([organizationId, status])
+  @@map("tenders")
+}
+
+model TenderLot {
+  id             String  @id @default(cuid())
+  organizationId String
+  tenderId       String
+  code           String
+  name           String
+  description    String?
+  sortOrder      Int     @default(0)
+
+  tender      Tender       @relation(fields: [tenderId], references: [id], onDelete: Cascade)
+  items       TenderItem[]
+  directCosts DirectCost[]
+
+  @@unique([tenderId, code])
+  @@map("tender_lots")
+}
+
+/// One awarded line item. This is the reconciliation axis of the whole
+/// system: every purchase allocation, movement, delivery, acceptance and
+/// invoice line eventually references a TenderItem.
+/// Aggregate quantities/costs are NEVER stored here — they are computed from
+/// confirmed source transactions.
+model TenderItem {
+  id                       String    @id @default(cuid())
+  organizationId           String
+  tenderId                 String
+  tenderLotId              String?
+  itemCode                 String
+  itemName                 String
+  description              String?
+  contractModel            String?
+  approvedAlternativeModel String?
+  brand                    String?
+  origin                   String?
+  manufacturer             String?
+  specifications           String?
+  unit                     String
+  contractQuantity         Decimal   @db.Decimal(18, 3)
+  unitPriceExcludingTax    Decimal   @db.Decimal(18, 2)
+  taxRate                  Decimal   @default(0) @db.Decimal(5, 2)
+  taxAmount                Decimal   @default(0) @db.Decimal(18, 2) // line-level VAT: qty × unit price × rate, rounded half-up 2dp
+  unitPriceIncludingTax    Decimal   @db.Decimal(18, 2)
+  deliveryDeadline         DateTime?
+  warrantyMonths           Int?
+  serialTrackingRequired   Boolean   @default(false)
+  sortOrder                Int       @default(0)
+  createdAt                DateTime  @default(now())
+  updatedAt                DateTime  @updatedAt
+
+  tender                Tender                   @relation(fields: [tenderId], references: [id], onDelete: Cascade)
+  lot                   TenderLot?               @relation(fields: [tenderLotId], references: [id])
+  amendmentItems        ContractAmendmentItem[]
+  planItems             PurchasePlanItem[]
+  allocations           PurchaseItemAllocation[]
+  receiptItems          GoodsReceiptItem[]
+  returnItems           SupplierReturnItem[]
+  movements             ItemMovement[]
+  serialNumbers         SerialNumber[]
+  deliveryItems         DeliveryItem[]
+  customerReturnItems   CustomerReturnItem[]
+  acceptanceItems       AcceptanceItem[]
+  acceptanceAdjustments AcceptanceAdjustment[]
+  salesInvoiceItems     SalesInvoiceItem[]
+  supplierInvoiceItems  SupplierInvoiceItem[]
+  costAllocations       CostAllocation[]
+  directCosts           DirectCost[]
+
+  @@unique([tenderId, itemCode]) // business key — also the import dedup key
+  @@index([organizationId, tenderId])
+  @@map("tender_items")
+}
+
+// ============================================================
+// Contracts & amendments (phụ lục)
+// ============================================================
+
+/// confirmedById / cancelledById are audit stamps (user IDs) without FK
+/// relations to keep the graph lean; the AuditLog rows carry full relations.
+model Contract {
+  id                        String         @id @default(cuid())
+  organizationId            String
+  tenderId                  String
+  contractNumber            String
+  name                      String?
+  signedDate                DateTime?
+  effectiveDate             DateTime?
+  expiryDate                DateTime?
+  contractValueExcludingTax Decimal        @default(0) @db.Decimal(18, 2)
+  contractTaxAmount         Decimal        @default(0) @db.Decimal(18, 2)
+  contractValueIncludingTax Decimal        @default(0) @db.Decimal(18, 2)
+  paymentTerms              String?
+  deliveryTerms             String?
+  warrantyTerms             String?
+  status                    DocumentStatus @default(DRAFT)
+  confirmedAt               DateTime?
+  confirmedById             String?
+  cancelledAt               DateTime?
+  cancelledById             String?
+  cancellationReason        String?
+  notes                     String?
+  createdAt                 DateTime       @default(now())
+  updatedAt                 DateTime       @updatedAt
+
+  tender     Tender              @relation(fields: [tenderId], references: [id])
+  amendments ContractAmendment[]
+
+  @@unique([organizationId, contractNumber])
+  @@index([organizationId, tenderId])
+  @@map("contracts")
+}
+
+model ContractAmendment {
+  id                 String         @id @default(cuid())
+  organizationId     String
+  contractId         String
+  amendmentNumber    String
+  description        String?
+  signedDate         DateTime?
+  effectiveDate      DateTime
+  status             DocumentStatus @default(DRAFT)
+  confirmedAt        DateTime?
+  confirmedById      String?
+  cancelledAt        DateTime?
+  cancelledById      String?
+  cancellationReason String?
+  createdAt          DateTime       @default(now())
+  updatedAt          DateTime       @updatedAt
+
+  contract Contract                @relation(fields: [contractId], references: [id])
+  items    ContractAmendmentItem[]
+
+  @@unique([contractId, amendmentNumber])
+  @@index([organizationId, contractId])
+  @@map("contract_amendments")
+}
+
+enum AmendmentChangeType {
+  QUANTITY
+  UNIT_PRICE
+  MODEL
+  DEADLINE
+  PAYMENT_TERMS
+  OTHER
+}
+
+/// Original contract data is never overwritten: each amendment item records
+/// the before value (as of drafting) and the after value. Effective values
+/// are computed by applying CONFIRMED amendments in effective-date order.
+model ContractAmendmentItem {
+  id                          String              @id @default(cuid())
+  organizationId              String
+  amendmentId                 String
+  tenderItemId                String? // null for contract-level changes (e.g. payment terms)
+  changeType                  AmendmentChangeType
+  beforeQuantity              Decimal?            @db.Decimal(18, 3)
+  afterQuantity               Decimal?            @db.Decimal(18, 3)
+  beforeUnitPriceExcludingTax Decimal?            @db.Decimal(18, 2)
+  afterUnitPriceExcludingTax  Decimal?            @db.Decimal(18, 2)
+  beforeModel                 String?
+  afterModel                  String?
+  beforeDeliveryDeadline      DateTime?
+  afterDeliveryDeadline       DateTime?
+  beforeText                  String?
+  afterText                   String?
+  notes                       String?
+
+  amendment  ContractAmendment @relation(fields: [amendmentId], references: [id], onDelete: Cascade)
+  tenderItem TenderItem?       @relation(fields: [tenderItemId], references: [id])
+
+  @@index([amendmentId])
+  @@index([tenderItemId])
+  @@map("contract_amendment_items")
+}
+
+// ============================================================
+// Suppliers (Phase 2)
+// ============================================================
+
+model Supplier {
+  id             String   @id @default(cuid())
+  organizationId String
+  code           String
+  name           String
+  taxCode        String?
+  address        String?
+  phone          String?
+  email          String?
+  notes          String?
+  isActive       Boolean  @default(true)
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  contacts         SupplierContact[]
+  purchaseOrders   PurchaseOrder[]
+  supplierReturns  SupplierReturn[]
+  planItems        PurchasePlanItem[]
+  supplierInvoices SupplierInvoice[]
+  payments         SupplierPayment[]
+  advances         Advance[]
+  directCosts      DirectCost[]
+
+  @@unique([organizationId, code])
+  @@index([organizationId, name])
+  @@map("suppliers")
+}
+
+model SupplierContact {
+  id             String  @id @default(cuid())
+  organizationId String
+  supplierId     String
+  fullName       String
+  position       String?
+  phone          String?
+  email          String?
+  notes          String?
+
+  supplier Supplier @relation(fields: [supplierId], references: [id], onDelete: Cascade)
+
+  @@index([supplierId])
+  @@map("supplier_contacts")
+}
+
+// ============================================================
+// Purchase planning (planned cost baseline)
+// ============================================================
+
+model PurchasePlan {
+  id                 String         @id @default(cuid())
+  organizationId     String
+  tenderId           String
+  planNumber         String
+  name               String?
+  status             DocumentStatus @default(DRAFT)
+  notes              String?
+  confirmedAt        DateTime?
+  confirmedById      String?
+  cancelledAt        DateTime?
+  cancelledById      String?
+  cancellationReason String?
+  createdAt          DateTime       @default(now())
+  updatedAt          DateTime       @updatedAt
+
+  tender Tender             @relation(fields: [tenderId], references: [id])
+  items  PurchasePlanItem[]
+
+  @@unique([organizationId, planNumber])
+  @@index([organizationId, tenderId])
+  @@map("purchase_plans")
+}
+
+model PurchasePlanItem {
+  id                           String  @id @default(cuid())
+  organizationId               String
+  purchasePlanId               String
+  tenderItemId                 String
+  supplierId                   String? // intended supplier (optional)
+  plannedQuantity              Decimal @db.Decimal(18, 3)
+  plannedUnitPriceExcludingTax Decimal @db.Decimal(18, 2)
+  notes                        String?
+
+  plan       PurchasePlan @relation(fields: [purchasePlanId], references: [id], onDelete: Cascade)
+  tenderItem TenderItem   @relation(fields: [tenderItemId], references: [id])
+  supplier   Supplier?    @relation(fields: [supplierId], references: [id])
+
+  @@index([purchasePlanId])
+  @@index([tenderItemId])
+  @@map("purchase_plan_items")
+}
+
+// ============================================================
+// Purchase orders & allocations to tender items
+// ============================================================
+
+model PurchaseOrder {
+  id                   String         @id @default(cuid())
+  organizationId       String
+  supplierId           String
+  orderNumber          String
+  orderDate            DateTime
+  expectedDeliveryDate DateTime?
+  status               DocumentStatus @default(DRAFT)
+  paymentTerms         String?
+  notes                String?
+  confirmedAt          DateTime?
+  confirmedById        String?
+  cancelledAt          DateTime?
+  cancelledById        String?
+  cancellationReason   String?
+  createdAt            DateTime       @default(now())
+  updatedAt            DateTime       @updatedAt
+
+  supplier Supplier            @relation(fields: [supplierId], references: [id])
+  items    PurchaseOrderItem[]
+  receipts GoodsReceipt[]
+
+  @@unique([organizationId, orderNumber])
+  @@index([organizationId, supplierId])
+  @@index([organizationId, status])
+  @@map("purchase_orders")
+}
+
+model PurchaseOrderItem {
+  id                    String  @id @default(cuid())
+  organizationId        String
+  purchaseOrderId       String
+  itemCode              String?
+  itemName              String
+  description           String?
+  unit                  String
+  quantity              Decimal @db.Decimal(18, 3)
+  unitPriceExcludingTax Decimal @db.Decimal(18, 2)
+  taxRate               Decimal @default(0) @db.Decimal(5, 2)
+  taxAmount             Decimal @default(0) @db.Decimal(18, 2)
+  unitPriceIncludingTax Decimal @db.Decimal(18, 2)
+  sortOrder             Int     @default(0)
+
+  purchaseOrder PurchaseOrder            @relation(fields: [purchaseOrderId], references: [id], onDelete: Cascade)
+  allocations   PurchaseItemAllocation[]
+  receiptItems  GoodsReceiptItem[]
+  returnItems   SupplierReturnItem[]
+
+  @@index([purchaseOrderId])
+  @@map("purchase_order_items")
+}
+
+/// Allocation of one purchase order line to one tender item. A PO line may
+/// be split across several tender items (and a tender item may be sourced
+/// from many PO lines / suppliers). Confirmed-PO allocations drive the
+/// "ordered quantity" and "committed cost" aggregates.
+model PurchaseItemAllocation {
+  id                  String  @id @default(cuid())
+  organizationId      String
+  purchaseOrderItemId String
+  tenderItemId        String
+  quantity            Decimal @db.Decimal(18, 3)
+  notes               String?
+
+  purchaseOrderItem PurchaseOrderItem @relation(fields: [purchaseOrderItemId], references: [id], onDelete: Cascade)
+  tenderItem        TenderItem        @relation(fields: [tenderItemId], references: [id])
+
+  @@unique([purchaseOrderItemId, tenderItemId])
+  @@index([tenderItemId])
+  @@map("purchase_item_allocations")
+}
+
+// ============================================================
+// Goods receipts & supplier returns
+// ============================================================
+
+model GoodsReceipt {
+  id                 String         @id @default(cuid())
+  organizationId     String
+  purchaseOrderId    String
+  receiptNumber      String
+  receiptDate        DateTime
+  status             DocumentStatus @default(DRAFT)
+  notes              String?
+  confirmedAt        DateTime?
+  confirmedById      String?
+  cancelledAt        DateTime?
+  cancelledById      String?
+  cancellationReason String?
+  createdAt          DateTime       @default(now())
+  updatedAt          DateTime       @updatedAt
+
+  purchaseOrder PurchaseOrder      @relation(fields: [purchaseOrderId], references: [id])
+  items         GoodsReceiptItem[]
+
+  @@unique([organizationId, receiptNumber])
+  @@index([organizationId, purchaseOrderId])
+  @@map("goods_receipts")
+}
+
+model GoodsReceiptItem {
+  id                  String  @id @default(cuid())
+  organizationId      String
+  goodsReceiptId      String
+  purchaseOrderItemId String
+  tenderItemId        String
+  quantity            Decimal @db.Decimal(18, 3)
+  notes               String?
+
+  goodsReceipt      GoodsReceipt      @relation(fields: [goodsReceiptId], references: [id], onDelete: Cascade)
+  purchaseOrderItem PurchaseOrderItem @relation(fields: [purchaseOrderItemId], references: [id])
+  tenderItem        TenderItem        @relation(fields: [tenderItemId], references: [id])
+  serialNumbers     SerialNumber[]
+
+  @@index([goodsReceiptId])
+  @@index([tenderItemId])
+  @@map("goods_receipt_items")
+}
+
+model SupplierReturn {
+  id                 String         @id @default(cuid())
+  organizationId     String
+  supplierId         String
+  purchaseOrderId    String?
+  returnNumber       String
+  returnDate         DateTime
+  reason             String?
+  status             DocumentStatus @default(DRAFT)
+  confirmedAt        DateTime?
+  confirmedById      String?
+  cancelledAt        DateTime?
+  cancelledById      String?
+  cancellationReason String?
+  createdAt          DateTime       @default(now())
+  updatedAt          DateTime       @updatedAt
+
+  supplier Supplier             @relation(fields: [supplierId], references: [id])
+  items    SupplierReturnItem[]
+
+  @@unique([organizationId, returnNumber])
+  @@index([organizationId, supplierId])
+  @@map("supplier_returns")
+}
+
+model SupplierReturnItem {
+  id                  String  @id @default(cuid())
+  organizationId      String
+  supplierReturnId    String
+  tenderItemId        String
+  purchaseOrderItemId String?
+  quantity            Decimal @db.Decimal(18, 3)
+  notes               String?
+
+  supplierReturn    SupplierReturn     @relation(fields: [supplierReturnId], references: [id], onDelete: Cascade)
+  tenderItem        TenderItem         @relation(fields: [tenderItemId], references: [id])
+  purchaseOrderItem PurchaseOrderItem? @relation(fields: [purchaseOrderItemId], references: [id])
+
+  @@index([supplierReturnId])
+  @@index([tenderItemId])
+  @@map("supplier_return_items")
+}
+
+// ============================================================
+// Item movements — the source-of-truth transaction log
+// ============================================================
+
+enum MovementType {
+  SUPPLIER_RECEIPT
+  SUPPLIER_RETURN
+  CUSTOMER_DELIVERY
+  CUSTOMER_RETURN
+  RECALL
+  POSITIVE_ADJUSTMENT
+  NEGATIVE_ADJUSTMENT
+}
+
+enum MovementStatus {
+  CONFIRMED
+  CANCELLED
+}
+
+/// One confirmed quantity movement of a tender item. Movements are written
+/// when their source document is CONFIRMED and marked CANCELLED (never
+/// deleted) when it is cancelled. Every aggregate (received, delivered, on
+/// hand…) is a sum over CONFIRMED movements — rebuildable at any time.
+model ItemMovement {
+  id                   String         @id @default(cuid())
+  organizationId       String
+  tenderId             String
+  tenderItemId         String
+  movementType         MovementType
+  quantity             Decimal        @db.Decimal(18, 3) // always positive; direction comes from movementType
+  transactionDate      DateTime
+  sourceDocumentType   String // "GoodsReceipt" | "SupplierReturn" | "DeliveryOrder" | ...
+  sourceDocumentId     String
+  sourceDocumentItemId String?
+  status               MovementStatus @default(CONFIRMED)
+  createdById          String?
+  createdAt            DateTime       @default(now())
+  cancelledAt          DateTime?
+
+  tender     Tender     @relation(fields: [tenderId], references: [id])
+  tenderItem TenderItem @relation(fields: [tenderItemId], references: [id])
+  serialMovements SerialMovement[]
+
+  @@index([organizationId, tenderItemId, movementType, status])
+  @@index([sourceDocumentType, sourceDocumentId])
+  @@index([organizationId, tenderId])
+  @@map("item_movements")
+}
+
+// ============================================================
+// Serial numbers
+// ============================================================
+
+enum SerialStatus {
+  IN_STOCK
+  RETURNED_TO_SUPPLIER
+  DELIVERED
+  CUSTOMER_RETURNED
+  RECALLED
+}
+
+model SerialNumber {
+  id                 String       @id @default(cuid())
+  organizationId     String
+  tenderId           String
+  tenderItemId       String
+  serial             String
+  status             SerialStatus @default(IN_STOCK)
+  goodsReceiptItemId String?
+  createdAt          DateTime     @default(now())
+  updatedAt          DateTime     @updatedAt
+
+  tenderItem       TenderItem        @relation(fields: [tenderItemId], references: [id])
+  goodsReceiptItem GoodsReceiptItem? @relation(fields: [goodsReceiptItemId], references: [id])
+  movements        SerialMovement[]
+
+  @@unique([tenderItemId, serial])
+  @@index([organizationId, tenderId])
+  @@map("serial_numbers")
+}
+
+model SerialMovement {
+  id             String   @id @default(cuid())
+  organizationId String
+  serialNumberId String
+  itemMovementId String?
+  fromStatus     SerialStatus?
+  toStatus       SerialStatus
+  createdById    String?
+  createdAt      DateTime @default(now())
+
+  serialNumber SerialNumber  @relation(fields: [serialNumberId], references: [id], onDelete: Cascade)
+  itemMovement ItemMovement? @relation(fields: [itemMovementId], references: [id])
+
+  @@index([serialNumberId])
+  @@map("serial_movements")
+}
+
+// ============================================================
+// Deliveries (Phase 3) — giao hàng cho khách
+// ============================================================
+
+/// Lightweight delivery schedule entry (not a financial document):
+/// planned date + scope note. Delivery orders may reference a plan.
+model DeliveryPlan {
+  id             String    @id @default(cuid())
+  organizationId String
+  tenderId       String
+  planNumber     String
+  name           String?
+  plannedDate    DateTime?
+  description    String?
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  tender         Tender          @relation(fields: [tenderId], references: [id])
+  deliveryOrders DeliveryOrder[]
+
+  @@unique([organizationId, planNumber])
+  @@index([organizationId, tenderId])
+  @@map("delivery_plans")
+}
+
+model DeliveryOrder {
+  id                 String         @id @default(cuid())
+  organizationId     String
+  tenderId           String
+  deliveryPlanId     String?
+  deliveryNumber     String
+  deliveryDate       DateTime
+  deliveryAddress    String?
+  receiverName       String?
+  vehicleInfo        String?
+  status             DocumentStatus @default(DRAFT)
+  notes              String?
+  confirmedAt        DateTime?
+  confirmedById      String?
+  cancelledAt        DateTime?
+  cancelledById      String?
+  cancellationReason String?
+  createdAt          DateTime       @default(now())
+  updatedAt          DateTime       @updatedAt
+
+  tender       Tender         @relation(fields: [tenderId], references: [id])
+  deliveryPlan DeliveryPlan?  @relation(fields: [deliveryPlanId], references: [id])
+  items        DeliveryItem[]
+  directCosts  DirectCost[]
+
+  @@unique([organizationId, deliveryNumber])
+  @@index([organizationId, tenderId])
+  @@map("delivery_orders")
+}
+
+model DeliveryItem {
+  id              String  @id @default(cuid())
+  organizationId  String
+  deliveryOrderId String
+  tenderItemId    String
+  quantity        Decimal @db.Decimal(18, 3)
+  /// Structured serial payload for serial-tracked items: {"serials": [...]}
+  notes           String?
+
+  deliveryOrder DeliveryOrder @relation(fields: [deliveryOrderId], references: [id], onDelete: Cascade)
+  tenderItem    TenderItem    @relation(fields: [tenderItemId], references: [id])
+
+  @@index([deliveryOrderId])
+  @@index([tenderItemId])
+  @@map("delivery_items")
+}
+
+// ============================================================
+// Customer returns & recalls (Phase 3)
+// ============================================================
+
+enum CustomerReturnType {
+  RETURN // khách hàng trả lại
+  RECALL // doanh nghiệp thu hồi
+}
+
+model CustomerReturn {
+  id                 String             @id @default(cuid())
+  organizationId     String
+  tenderId           String
+  returnType         CustomerReturnType @default(RETURN)
+  returnNumber       String
+  returnDate         DateTime
+  reason             String?
+  status             DocumentStatus     @default(DRAFT)
+  confirmedAt        DateTime?
+  confirmedById      String?
+  cancelledAt        DateTime?
+  cancelledById      String?
+  cancellationReason String?
+  createdAt          DateTime           @default(now())
+  updatedAt          DateTime           @updatedAt
+
+  tender Tender               @relation(fields: [tenderId], references: [id])
+  items  CustomerReturnItem[]
+
+  @@unique([organizationId, returnNumber])
+  @@index([organizationId, tenderId])
+  @@map("customer_returns")
+}
+
+model CustomerReturnItem {
+  id               String  @id @default(cuid())
+  organizationId   String
+  customerReturnId String
+  tenderItemId     String
+  quantity         Decimal @db.Decimal(18, 3)
+  /// Structured serial payload: {"serials": [...]}
+  notes            String?
+
+  customerReturn CustomerReturn @relation(fields: [customerReturnId], references: [id], onDelete: Cascade)
+  tenderItem     TenderItem     @relation(fields: [tenderItemId], references: [id])
+
+  @@index([customerReturnId])
+  @@index([tenderItemId])
+  @@map("customer_return_items")
+}
+
+// ============================================================
+// Acceptances (Phase 3) — nghiệm thu, độc lập với giao hàng
+// ============================================================
+
+model AcceptanceRecord {
+  id                 String         @id @default(cuid())
+  organizationId     String
+  tenderId           String
+  acceptanceNumber   String
+  acceptanceDate     DateTime
+  description        String?
+  participants       String? // đại diện các bên ký biên bản
+  status             DocumentStatus @default(DRAFT)
+  confirmedAt        DateTime?
+  confirmedById      String?
+  cancelledAt        DateTime?
+  cancelledById      String?
+  cancellationReason String?
+  createdAt          DateTime       @default(now())
+  updatedAt          DateTime       @updatedAt
+
+  tender      Tender                 @relation(fields: [tenderId], references: [id])
+  items       AcceptanceItem[]
+  adjustments AcceptanceAdjustment[]
+
+  @@unique([organizationId, acceptanceNumber])
+  @@index([organizationId, tenderId])
+  @@map("acceptance_records")
+}
+
+/// Accepted quantity AND value per line: the acceptance value defaults to the
+/// effective contract price at drafting time but the record may state a
+/// different price (assumption #8). Accepted revenue derives from these lines.
+model AcceptanceItem {
+  id                    String  @id @default(cuid())
+  organizationId        String
+  acceptanceRecordId    String
+  tenderItemId          String
+  quantity              Decimal @db.Decimal(18, 3)
+  unitPriceExcludingTax Decimal @db.Decimal(18, 2)
+  taxRate               Decimal @default(0) @db.Decimal(5, 2)
+  notes                 String?
+
+  acceptanceRecord AcceptanceRecord @relation(fields: [acceptanceRecordId], references: [id], onDelete: Cascade)
+  tenderItem       TenderItem       @relation(fields: [tenderItemId], references: [id])
+
+  @@index([acceptanceRecordId])
+  @@index([tenderItemId])
+  @@map("acceptance_items")
+}
+
+/// Post-acceptance correction of one line (usually a reduction). Applied on
+/// top of a CONFIRMED acceptance record; quantityDelta may be negative or
+/// positive. Accepted aggregates = Σ items + Σ confirmed adjustment deltas.
+model AcceptanceAdjustment {
+  id                 String         @id @default(cuid())
+  organizationId     String
+  acceptanceRecordId String
+  tenderItemId       String
+  adjustmentNumber   String
+  adjustmentDate     DateTime
+  quantityDelta      Decimal        @db.Decimal(18, 3)
+  reason             String?
+  status             DocumentStatus @default(DRAFT)
+  confirmedAt        DateTime?
+  confirmedById      String?
+  cancelledAt        DateTime?
+  cancelledById      String?
+  cancellationReason String?
+  createdAt          DateTime       @default(now())
+  updatedAt          DateTime       @updatedAt
+
+  acceptanceRecord AcceptanceRecord @relation(fields: [acceptanceRecordId], references: [id])
+  tenderItem       TenderItem       @relation(fields: [tenderItemId], references: [id])
+
+  @@unique([organizationId, adjustmentNumber])
+  @@index([acceptanceRecordId])
+  @@index([tenderItemId])
+  @@map("acceptance_adjustments")
+}
+
+// ============================================================
+// Invoicing (Phase 4) — hóa đơn đầu ra & đầu vào
+// ============================================================
+
+model SalesInvoice {
+  id                 String         @id @default(cuid())
+  organizationId     String
+  tenderId           String
+  customerId         String
+  invoiceNumber      String
+  invoiceSeries      String?
+  invoiceDate        DateTime
+  dueDate            DateTime?
+  status             DocumentStatus @default(DRAFT)
+  // Totals are snapshotted from lines at confirm time (sum of rounded lines).
+  totalExcludingTax  Decimal        @default(0) @db.Decimal(18, 2)
+  totalTaxAmount     Decimal        @default(0) @db.Decimal(18, 2)
+  totalIncludingTax  Decimal        @default(0) @db.Decimal(18, 2)
+  notes              String?
+  confirmedAt        DateTime?
+  confirmedById      String?
+  cancelledAt        DateTime?
+  cancelledById      String?
+  cancellationReason String?
+  createdAt          DateTime       @default(now())
+  updatedAt          DateTime       @updatedAt
+
+  tender             Tender              @relation(fields: [tenderId], references: [id])
+  customer           Customer            @relation(fields: [customerId], references: [id])
+  items              SalesInvoiceItem[]
+  receiptAllocations ReceiptAllocation[]
+  advanceAllocations AdvanceAllocation[]
+  retentions         Retention[]
+
+  @@unique([organizationId, invoiceNumber])
+  @@index([organizationId, tenderId])
+  @@index([organizationId, customerId])
+  @@map("sales_invoices")
+}
+
+model SalesInvoiceItem {
+  id                    String  @id @default(cuid())
+  organizationId        String
+  salesInvoiceId        String
+  tenderItemId          String?
+  description           String
+  unit                  String?
+  quantity              Decimal @db.Decimal(18, 3)
+  unitPriceExcludingTax Decimal @db.Decimal(18, 2)
+  taxRate               Decimal @default(0) @db.Decimal(5, 2)
+  taxAmount             Decimal @default(0) @db.Decimal(18, 2)
+
+  salesInvoice SalesInvoice @relation(fields: [salesInvoiceId], references: [id], onDelete: Cascade)
+  tenderItem   TenderItem?  @relation(fields: [tenderItemId], references: [id])
+
+  @@index([salesInvoiceId])
+  @@index([tenderItemId])
+  @@map("sales_invoice_items")
+}
+
+/// Supplier invoices: the supplier issues the number, so uniqueness is per
+/// supplier. Lines may reference tender items — the actual-cost source.
+model SupplierInvoice {
+  id                 String         @id @default(cuid())
+  organizationId     String
+  supplierId         String
+  purchaseOrderId    String?
+  invoiceNumber      String
+  invoiceSeries      String?
+  invoiceDate        DateTime
+  dueDate            DateTime?
+  status             DocumentStatus @default(DRAFT)
+  totalExcludingTax  Decimal        @default(0) @db.Decimal(18, 2)
+  totalTaxAmount     Decimal        @default(0) @db.Decimal(18, 2)
+  totalIncludingTax  Decimal        @default(0) @db.Decimal(18, 2)
+  notes              String?
+  confirmedAt        DateTime?
+  confirmedById      String?
+  cancelledAt        DateTime?
+  cancelledById      String?
+  cancellationReason String?
+  createdAt          DateTime       @default(now())
+  updatedAt          DateTime       @updatedAt
+
+  supplier           Supplier                    @relation(fields: [supplierId], references: [id])
+  items              SupplierInvoiceItem[]
+  paymentAllocations SupplierPaymentAllocation[]
+  advanceAllocations AdvanceAllocation[]
+
+  @@unique([organizationId, supplierId, invoiceNumber])
+  @@index([organizationId, supplierId])
+  @@map("supplier_invoices")
+}
+
+model SupplierInvoiceItem {
+  id                    String  @id @default(cuid())
+  organizationId        String
+  supplierInvoiceId     String
+  tenderItemId          String?
+  purchaseOrderItemId   String?
+  description           String
+  unit                  String?
+  quantity              Decimal @db.Decimal(18, 3)
+  unitPriceExcludingTax Decimal @db.Decimal(18, 2)
+  taxRate               Decimal @default(0) @db.Decimal(5, 2)
+  taxAmount             Decimal @default(0) @db.Decimal(18, 2)
+
+  supplierInvoice SupplierInvoice @relation(fields: [supplierInvoiceId], references: [id], onDelete: Cascade)
+  tenderItem      TenderItem?     @relation(fields: [tenderItemId], references: [id])
+
+  @@index([supplierInvoiceId])
+  @@index([tenderItemId])
+  @@map("supplier_invoice_items")
+}
+
+// ============================================================
+// Payments (Phase 4) — phiếu thu / phiếu chi / phân bổ nhiều-nhiều
+// ============================================================
+
+enum PaymentMethod {
+  CASH
+  BANK_TRANSFER
+  OTHER
+}
+
+/// Money received from a customer. One receipt may settle many invoices
+/// (allocations); one invoice may be settled by many receipts.
+model Receipt {
+  id                 String         @id @default(cuid())
+  organizationId     String
+  customerId         String
+  receiptNumber      String
+  receiptDate        DateTime
+  amount             Decimal        @db.Decimal(18, 2)
+  method             PaymentMethod  @default(BANK_TRANSFER)
+  reference          String?
+  status             DocumentStatus @default(DRAFT)
+  notes              String?
+  confirmedAt        DateTime?
+  confirmedById      String?
+  cancelledAt        DateTime?
+  cancelledById      String?
+  cancellationReason String?
+  createdAt          DateTime       @default(now())
+  updatedAt          DateTime       @updatedAt
+
+  customer    Customer            @relation(fields: [customerId], references: [id])
+  allocations ReceiptAllocation[]
+
+  @@unique([organizationId, receiptNumber])
+  @@index([organizationId, customerId])
+  @@map("receipts")
+}
+
+model ReceiptAllocation {
+  id             String  @id @default(cuid())
+  organizationId String
+  receiptId      String
+  salesInvoiceId String
+  amount         Decimal @db.Decimal(18, 2)
+
+  receipt      Receipt      @relation(fields: [receiptId], references: [id], onDelete: Cascade)
+  salesInvoice SalesInvoice @relation(fields: [salesInvoiceId], references: [id])
+
+  @@unique([receiptId, salesInvoiceId])
+  @@index([salesInvoiceId])
+  @@map("receipt_allocations")
+}
+
+/// Money paid to a supplier; allocations settle supplier invoices.
+model SupplierPayment {
+  id                 String         @id @default(cuid())
+  organizationId     String
+  supplierId         String
+  paymentNumber      String
+  paymentDate        DateTime
+  amount             Decimal        @db.Decimal(18, 2)
+  method             PaymentMethod  @default(BANK_TRANSFER)
+  reference          String?
+  status             DocumentStatus @default(DRAFT)
+  notes              String?
+  confirmedAt        DateTime?
+  confirmedById      String?
+  cancelledAt        DateTime?
+  cancelledById      String?
+  cancellationReason String?
+  createdAt          DateTime       @default(now())
+  updatedAt          DateTime       @updatedAt
+
+  supplier    Supplier                    @relation(fields: [supplierId], references: [id])
+  allocations SupplierPaymentAllocation[]
+
+  @@unique([organizationId, paymentNumber])
+  @@index([organizationId, supplierId])
+  @@map("supplier_payments")
+}
+
+model SupplierPaymentAllocation {
+  id                String  @id @default(cuid())
+  organizationId    String
+  supplierPaymentId String
+  supplierInvoiceId String
+  amount            Decimal @db.Decimal(18, 2)
+
+  supplierPayment SupplierPayment @relation(fields: [supplierPaymentId], references: [id], onDelete: Cascade)
+  supplierInvoice SupplierInvoice @relation(fields: [supplierInvoiceId], references: [id])
+
+  @@unique([supplierPaymentId, supplierInvoiceId])
+  @@index([supplierInvoiceId])
+  @@map("supplier_payment_allocations")
+}
+
+// ============================================================
+// Advances / retentions / guarantees (Phase 4)
+// ============================================================
+
+enum AdvanceDirection {
+  CUSTOMER_ADVANCE // khách hàng ứng trước cho doanh nghiệp
+  SUPPLIER_ADVANCE // doanh nghiệp ứng trước cho nhà cung cấp
+}
+
+/// An advance is cash received/paid BEFORE any invoice exists. It may later
+/// be applied to invoices via AdvanceAllocation — never required to.
+model Advance {
+  id                 String           @id @default(cuid())
+  organizationId     String
+  direction          AdvanceDirection
+  customerId         String?
+  supplierId         String?
+  tenderId           String?
+  advanceNumber      String
+  advanceDate        DateTime
+  amount             Decimal          @db.Decimal(18, 2)
+  method             PaymentMethod    @default(BANK_TRANSFER)
+  reference          String?
+  status             DocumentStatus   @default(DRAFT)
+  notes              String?
+  confirmedAt        DateTime?
+  confirmedById      String?
+  cancelledAt        DateTime?
+  cancelledById      String?
+  cancellationReason String?
+  createdAt          DateTime         @default(now())
+  updatedAt          DateTime         @updatedAt
+
+  customer    Customer?           @relation(fields: [customerId], references: [id])
+  supplier    Supplier?           @relation(fields: [supplierId], references: [id])
+  tender      Tender?             @relation(fields: [tenderId], references: [id])
+  allocations AdvanceAllocation[]
+
+  @@unique([organizationId, advanceNumber])
+  @@index([organizationId, customerId])
+  @@index([organizationId, supplierId])
+  @@map("advances")
+}
+
+model AdvanceAllocation {
+  id                String  @id @default(cuid())
+  organizationId    String
+  advanceId         String
+  salesInvoiceId    String?
+  supplierInvoiceId String?
+  amount            Decimal @db.Decimal(18, 2)
+  createdAt         DateTime @default(now())
+
+  advance         Advance          @relation(fields: [advanceId], references: [id], onDelete: Cascade)
+  salesInvoice    SalesInvoice?    @relation(fields: [salesInvoiceId], references: [id])
+  supplierInvoice SupplierInvoice? @relation(fields: [supplierInvoiceId], references: [id])
+
+  @@index([advanceId])
+  @@index([salesInvoiceId])
+  @@index([supplierInvoiceId])
+  @@map("advance_allocations")
+}
+
+enum RetentionStatus {
+  HELD
+  RELEASED
+  CANCELLED
+}
+
+/// Contractual holdback (e.g. 5% until warranty ends). While HELD, its
+/// amount never counts toward normal overdue aging (spec 6.7).
+model Retention {
+  id                  String          @id @default(cuid())
+  organizationId      String
+  tenderId            String
+  salesInvoiceId      String?
+  description         String?
+  amount              Decimal         @db.Decimal(18, 2)
+  expectedReleaseDate DateTime?
+  status              RetentionStatus @default(HELD)
+  releasedAt          DateTime?
+  notes               String?
+  createdAt           DateTime        @default(now())
+  updatedAt           DateTime        @updatedAt
+
+  tender       Tender        @relation(fields: [tenderId], references: [id])
+  salesInvoice SalesInvoice? @relation(fields: [salesInvoiceId], references: [id])
+
+  @@index([organizationId, tenderId])
+  @@map("retentions")
+}
+
+enum GuaranteeType {
+  BID
+  PERFORMANCE
+  ADVANCE_REFUND
+  WARRANTY
+}
+
+enum GuaranteeStatus {
+  ACTIVE
+  RELEASED
+  CANCELLED
+}
+
+model Guarantee {
+  id              String          @id @default(cuid())
+  organizationId  String
+  tenderId        String
+  guaranteeType   GuaranteeType
+  guaranteeNumber String
+  issuer          String? // ngân hàng phát hành
+  amount          Decimal         @db.Decimal(18, 2)
+  issueDate       DateTime?
+  expiryDate      DateTime?
+  status          GuaranteeStatus @default(ACTIVE)
+  notes           String?
+  createdAt       DateTime        @default(now())
+  updatedAt       DateTime        @updatedAt
+
+  tender Tender @relation(fields: [tenderId], references: [id])
+
+  @@unique([organizationId, guaranteeNumber])
+  @@index([organizationId, tenderId])
+  @@map("guarantees")
+}
+
+// ============================================================
+// Direct costs (Phase 5) — chi phí trực tiếp của gói thầu
+// ============================================================
+
+enum CostAllocationMethod {
+  MANUAL
+  BY_VALUE
+  BY_QUANTITY
+}
+
+model CostCategory {
+  id             String   @id @default(cuid())
+  organizationId String
+  code           String
+  name           String
+  description    String?
+  isActive       Boolean  @default(true)
+  createdAt      DateTime @default(now())
+
+  directCosts DirectCost[]
+
+  @@unique([organizationId, code])
+  @@map("cost_categories")
+}
+
+/// A direct cost of a tender (shipping, installation, guarantee fees…).
+/// Scope: whole tender / one lot / one item / one delivery. The VAT of a
+/// cost that is NOT deductible is added to the effective cost amount
+/// (spec 8.6). On confirm, the effective amount is distributed to tender
+/// items as CostAllocation rows (MANUAL rows entered by the user;
+/// BY_VALUE / BY_QUANTITY computed from effective contract values).
+model DirectCost {
+  id                 String               @id @default(cuid())
+  organizationId     String
+  tenderId           String
+  costCategoryId     String
+  costNumber         String
+  description        String
+  costDate           DateTime
+  amount             Decimal              @db.Decimal(18, 2) // chưa VAT
+  vatAmount          Decimal              @default(0) @db.Decimal(18, 2)
+  vatDeductible      Boolean              @default(true)
+  supplierId         String?
+  allocationMethod   CostAllocationMethod @default(BY_VALUE)
+  tenderLotId        String?
+  tenderItemId       String?
+  deliveryOrderId    String?
+  status             DocumentStatus       @default(DRAFT)
+  notes              String?
+  confirmedAt        DateTime?
+  confirmedById      String?
+  cancelledAt        DateTime?
+  cancelledById      String?
+  cancellationReason String?
+  createdAt          DateTime             @default(now())
+  updatedAt          DateTime             @updatedAt
+
+  tender        Tender           @relation(fields: [tenderId], references: [id])
+  costCategory  CostCategory     @relation(fields: [costCategoryId], references: [id])
+  supplier      Supplier?        @relation(fields: [supplierId], references: [id])
+  tenderLot     TenderLot?       @relation(fields: [tenderLotId], references: [id])
+  tenderItem    TenderItem?      @relation(fields: [tenderItemId], references: [id])
+  deliveryOrder DeliveryOrder?   @relation(fields: [deliveryOrderId], references: [id])
+  allocations   CostAllocation[]
+
+  @@unique([organizationId, costNumber])
+  @@index([organizationId, tenderId])
+  @@map("direct_costs")
+}
+
+model CostAllocation {
+  id             String  @id @default(cuid())
+  organizationId String
+  directCostId   String
+  tenderItemId   String
+  amount         Decimal @db.Decimal(18, 2)
+
+  directCost DirectCost @relation(fields: [directCostId], references: [id], onDelete: Cascade)
+  tenderItem TenderItem @relation(fields: [tenderItemId], references: [id])
+
+  @@unique([directCostId, tenderItemId])
+  @@index([tenderItemId])
+  @@map("cost_allocations")
+}
+
+// ============================================================
+// Documents (Phase 6) — chứng từ đính kèm
+// ============================================================
+
+/// An uploaded business document. Files live in pluggable storage (local
+/// disk in dev / a mounted volume or S3-compatible bucket in production).
+/// There is NO permanent public URL: downloads go through an authorized
+/// route handler and every download is audit-logged (spec 6.9 / 10.9).
+model Document {
+  id             String   @id @default(cuid())
+  organizationId String
+  fileName       String // tên file gốc
+  storageKey     String // khóa trong storage backend
+  mimeType       String
+  sizeBytes      Int
+  category       String? // HOP_DONG | HOA_DON | BIEN_BAN | BAO_LANH | KHAC…
+  description    String?
+  uploadedById   String?
+  createdAt      DateTime @default(now())
+
+  links DocumentLink[]
+
+  @@index([organizationId, createdAt])
+  @@map("documents")
+}
+
+/// Links one document to any business entity (tender, contract, PO, receipt,
+/// delivery, acceptance, invoice, payment, cost…).
+model DocumentLink {
+  id             String @id @default(cuid())
+  organizationId String
+  documentId     String
+  entityType     String // "Tender" | "Contract" | "PurchaseOrder" | ...
+  entityId       String
+
+  document Document @relation(fields: [documentId], references: [id], onDelete: Cascade)
+
+  @@unique([documentId, entityType, entityId])
+  @@index([entityType, entityId])
+  @@map("document_links")
+}
+
+// ============================================================
+// Excel import batches (dedup by file hash + business keys)
+// ============================================================
+
+model ImportBatch {
+  id             String   @id @default(cuid())
+  organizationId String
+  tenderId       String
+  fileName       String
+  fileHash       String // SHA-256 of the uploaded file bytes
+  sheetName      String?
+  totalRows      Int
+  importedRows   Int
+  errorRows      Int
+  errors         Json? // [{ row, message }]
+  createdById    String?
+  createdAt      DateTime @default(now())
+
+  tender Tender @relation(fields: [tenderId], references: [id])
+
+  @@unique([tenderId, fileHash]) // re-importing the identical file into the same tender is blocked
+  @@index([organizationId, tenderId])
+  @@map("import_batches")
+}
