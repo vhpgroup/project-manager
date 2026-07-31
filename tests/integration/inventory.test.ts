@@ -270,6 +270,73 @@ describe("goods receipts, returns, movements & serials", () => {
     expect(row.purchasingStatus).toBe("FULLY_ORDERED");
   });
 
+  it("cancels a multi-line receipt (serials included) and keeps the per-line return guard", async () => {
+    const {
+      ctx,
+      tenderId,
+      itemId,
+      serialItemId,
+      supplierId,
+      orderId,
+      orderLineId,
+      serialLineId,
+    } = await setup();
+
+    // one receipt covering BOTH lines: 10 normal + 3 serial-tracked
+    const receipt = await createReceipt(ctx, orderId, {
+      receiptDate: "2026-07-05",
+    });
+    await addReceiptItem(ctx, receipt.id, {
+      purchaseOrderItemId: orderLineId,
+      tenderItemId: itemId,
+      quantity: "10",
+    });
+    await addReceiptItem(ctx, receipt.id, {
+      purchaseOrderItemId: serialLineId,
+      tenderItemId: serialItemId,
+      quantity: "3",
+      serials: ["SN-1", "SN-2", "SN-3"],
+    });
+    await confirmReceipt(ctx, receipt.id);
+
+    // a confirmed supplier return on one line blocks the cancel (batched guard)
+    const supplierReturn = await createReturn(ctx, {
+      supplierId,
+      returnDate: "2026-07-10",
+    });
+    await addReturnItem(ctx, supplierReturn.id, {
+      tenderItemId: itemId,
+      quantity: "2",
+    });
+    await confirmReturn(ctx, supplierReturn.id);
+    await expect(cancelReceipt(ctx, receipt.id, "Thử hủy")).rejects.toThrow(
+      /đã trả nhà cung cấp nhiều hơn/,
+    );
+
+    // reverse the return → the multi-line cancel goes through in one shot
+    await cancelReturn(ctx, supplierReturn.id, "Đảo phiếu trả để hủy phiếu nhận");
+    await cancelReceipt(ctx, receipt.id, "Nhập nhầm cả phiếu");
+
+    const movements = await prisma.itemMovement.findMany({
+      where: { sourceDocumentId: receipt.id },
+    });
+    expect(movements).toHaveLength(2);
+    expect(movements.every((movement) => movement.status === "CANCELLED")).toBe(
+      true,
+    );
+
+    // serials created by the receipt vanish with it
+    expect(
+      await prisma.serialNumber.count({
+        where: { tenderItemId: serialItemId },
+      }),
+    ).toBe(0);
+
+    const reconciliation = await getReconciliationTable(ctx, tenderId);
+    const row = reconciliation.rows.find((r) => r.itemId === itemId)!;
+    expect(row.receivedQuantity.toString()).toBe("0");
+  });
+
   it("cannot cancel a PO that has confirmed receipts", async () => {
     const { ctx, itemId, orderId, orderLineId } = await setup();
     await receiveQuantity(ctx, orderId, orderLineId, itemId, "1", "2026-07-05");

@@ -12,7 +12,7 @@ import type { AuthContext } from "@/modules/permissions/service";
 import { assertPermission } from "@/modules/permissions/service";
 import { emptyToNull } from "@/modules/customers/validation";
 import { parseDateInput } from "@/modules/tenders/validation";
-import { outstandingOfSupplierInvoice } from "@/modules/invoicing/supplier-service";
+import { outstandingOfSupplierInvoices } from "@/modules/invoicing/supplier-service";
 import {
   setPaymentAllocationsSchema,
   supplierPaymentSchema,
@@ -237,11 +237,21 @@ export async function confirmSupplierPayment(
     throw new InvalidStateError("Chỉ phiếu chi ở trạng thái nháp mới xác nhận được");
   }
 
+  // Per-invoice guard: allocation must not exceed the CURRENT outstanding.
+  // Outstanding of every referenced invoice is loaded in one batch
+  // (was one query per allocation — N+1).
+  const outstandingByInvoice = await outstandingOfSupplierInvoices(
+    ctx.organizationId,
+    payment.allocations.map((allocation) => allocation.supplierInvoiceId),
+  );
   for (const allocation of payment.allocations) {
-    const outstanding = await outstandingOfSupplierInvoice(
-      ctx.organizationId,
-      allocation.supplierInvoiceId,
-    );
+    const outstanding = outstandingByInvoice.get(allocation.supplierInvoiceId);
+    if (outstanding === undefined) {
+      throw new NotFoundError(
+        "Hóa đơn nhà cung cấp",
+        allocation.supplierInvoiceId,
+      );
+    }
     if (d(allocation.amount).greaterThan(outstanding)) {
       throw new ValidationError(
         `Phân bổ ${allocation.amount.toString()} vượt số còn phải trả (${outstanding.toString()}) của hóa đơn ${allocation.supplierInvoice.invoiceNumber}`,
