@@ -252,3 +252,38 @@
 | Lint / Typecheck / Unit / Integration / E2E / Build | ✅ | 71 + 89 + 5 tests, build 53 routes — tất cả xanh |
 
 **MVP HOÀN THÀNH** — sẵn sàng pilot với dữ liệu doanh nghiệp thật.
+
+---
+
+## Hardening — Sửa 4 phát hiện từ code review (2026-07-31)
+
+### Hạng mục đã hoàn thành
+- **Đánh số chứng từ chống race**: `nextDocumentNumber` chuyển vào TRONG transaction insert, mở đầu bằng `pg_advisory_xact_lock(hashtext(orgId), hashtext(prefix))` — khóa nhả tự động khi COMMIT/ROLLBACK nên cửa sổ count→insert được tuần tự hóa theo (org, prefix). Refactor đồng loạt 14 điểm tạo chứng từ (PO/PP/GR/SR/DP/DO/CR/AC/AA/SI/AD/PM/RC/DC): số tự sinh cấp trong transaction, số người dùng nhập vẫn pre-check + unique constraint là chốt cuối.
+- **Rate limiting đăng nhập** (`src/modules/auth/rate-limit.ts`): sliding window 15 phút, 5 lần sai / email + 20 lần sai / IP; đăng nhập thành công xóa bucket email (giữ bucket IP chống quét tài khoản); lỗi `RateLimitError` (429) kèm retry-after; ghi chú rõ giới hạn in-process (đủ cho single container, chuyển Redis/Postgres khi scale replicas).
+- **`itemHasActivity` đầy đủ**: kiểm tra toàn bộ 15 quan hệ tham chiếu `TenderItem` (kế hoạch mua, phân bổ, phiếu nhận/trả, movement, serial, giao hàng, nghiệm thu, hóa đơn 2 chiều, chi phí) qua một query `_count` — chặn xóa hàng hóa đã phát sinh nghiệp vụ dù chưa có hợp đồng.
+- **Máy trạng thái gói thầu** (`src/modules/tenders/status.ts`): ACTIVE→COMPLETED/CANCELLED, COMPLETED→ACTIVE; CANCELLED là trạng thái cuối. Hủy gói thầu bị chặn khi còn hợp đồng CONFIRMED (phải hủy hợp đồng trước).
+
+### Test đã viết
+- Unit (+18): login-rate-limit (10 — budget email/IP, cửa sổ trượt, normalize email, reset sau thành công, quét tài khoản theo IP), tender-status (8 — bảng transition hợp lệ/chặn, no-op, thông điệp terminal).
+- Integration (+10): document-numbering (4 — 6 create song song ra số duy nhất liền mạch, nối tiếp sequence, độc lập theo org, số tay trùng vẫn Conflict), auth rate limit (3 — khóa email sau 5 lần kể cả mật khẩu đúng + không thêm audit row khi bị chặn, email khác không ảnh hưởng, thành công reset budget), tenders (3 — state machine + CANCELLED terminal, chặn hủy khi còn HĐ hiệu lực rồi hủy được sau khi hủy HĐ, chặn xóa item có kế hoạch mua & item sạch vẫn xóa được).
+
+### Lệnh kiểm tra đã chạy (tất cả PASS)
+- `pnpm lint` ✅ — `pnpm typecheck` ✅ — `pnpm test:unit` ✅ 89/89 — `pnpm test:integration` ✅ 99/99 — `pnpm build` ✅ — `pnpm test:e2e` ✅ 5/5
+
+---
+
+## Hardening đợt 2 — Hiệu năng, upload, headers, health check (2026-07-31)
+
+### Hạng mục đã hoàn thành
+- **Khử N+1 query**: `cancelReceipt` gom guard trả-hàng thành MỘT `groupBy` theo (tenderItemId, movementType) cho mọi dòng + gom xóa serial thành một `deleteMany`; `confirmSupplierPayment` / `confirmReceipt` dùng hàm batch mới `outstandingOfSupplierInvoices` / `outstandingOfSalesInvoices` (một query cho mọi hóa đơn được phân bổ, hàm số ít ủy quyền sang hàm batch — không trùng logic).
+- **Whitelist loại file upload** (`src/modules/documents/file-types.ts`): extension là cổng chính (25 loại: PDF, ảnh, Office, ODF, TXT/CSV, **XML hóa đơn điện tử**, ZIP/RAR/7Z); MIME client khai chỉ được phép *khớp* extension hoặc generic (octet-stream/rỗng) — chặn exe/script/HTML/SVG và double-extension (`.pdf.exe`); MIME lưu kho chuẩn hóa theo extension; form upload thêm `accept` hint.
+- **HTTP security headers** (`next.config.ts`): CSP chặt (app tự chứa, không asset ngoài; `unsafe-eval` chỉ dev), `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy`, `Permissions-Policy`, HSTS.
+- **Health check**: route công khai `/api/health` (SELECT 1 → 200/503, thêm vào PUBLIC_PATHS của middleware); `HEALTHCHECK` trong Dockerfile (node fetch, start-period 30s trùm migrate) + healthcheck cho service `app` trong compose production.
+
+### Test đã viết
+- Unit (+7): document-file-types (extension case-insensitive, loại hợp lệ, chặn exe/script/web, double extension, MIME mâu thuẫn, chuẩn hóa MIME, danh sách extension public).
+- Integration (+3): documents whitelist (exe/html/pdf.exe/MIME nói dối bị chặn; XLSX octet-stream nhận MIME chuẩn; XML đi qua), inventory (hủy phiếu nhận 2 dòng có serial: guard trả-hàng theo dòng chặn rồi cho hủy sau khi đảo phiếu trả, movement CANCELLED, serial biến mất, đối soát về 0), health (200 + db up, không cần auth).
+- E2E (+2): security headers trên bản build production (CSP có frame-ancestors 'none', không unsafe-eval, nosniff, DENY, HSTS, không x-powered-by), `/api/health` trả 200 không redirect login.
+
+### Lệnh kiểm tra đã chạy (tất cả PASS)
+- `pnpm lint` ✅ — `pnpm typecheck` ✅ — `pnpm test:unit` ✅ 96/96 — `pnpm test:integration` ✅ 102/102 — `pnpm build` ✅ (54 routes) — `pnpm test:e2e` ✅ 7/7
