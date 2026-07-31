@@ -58,5 +58,10 @@ RUN chmod +x /docker-entrypoint.sh
 USER nextjs
 EXPOSE 3000
 
+# Orchestrator-visible health: /api/health answers 200 only when the app is
+# up AND can reach the database. start-period covers boot + migrate deploy.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
+  CMD node -e "fetch(\`http://127.0.0.1:\${process.env.PORT || 3000}/api/health\`).then((res) => process.exit(res.ok ? 0 : 1)).catch(() => process.exit(1))"
+
 ENTRYPOINT ["/docker-entrypoint.sh"]
 CMD ["node", "server.js"]
