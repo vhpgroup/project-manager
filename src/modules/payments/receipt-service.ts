@@ -12,7 +12,7 @@ import type { AuthContext } from "@/modules/permissions/service";
 import { assertPermission } from "@/modules/permissions/service";
 import { emptyToNull } from "@/modules/customers/validation";
 import { parseDateInput } from "@/modules/tenders/validation";
-import { outstandingOfSalesInvoice } from "@/modules/invoicing/sales-service";
+import { outstandingOfSalesInvoices } from "@/modules/invoicing/sales-service";
 import {
   receiptSchema,
   setPaymentAllocationsSchema,
@@ -86,29 +86,33 @@ export async function createReceipt(ctx: AuthContext, input: ReceiptInput) {
   const receiptDate = parseDateInput(data.receiptDate);
   if (!receiptDate) throw new ValidationError("Ngày thu không hợp lệ");
 
-  const receiptNumber =
-    data.receiptNumber?.trim() ||
-    (await nextDocumentNumber("RC", (start, end) =>
-      prisma.receipt.count({
-        where: {
-          organizationId: ctx.organizationId,
-          createdAt: { gte: start, lt: end },
-        },
-      }),
-    ));
+  const providedReceiptNumber = data.receiptNumber?.trim() || null;
 
-  const duplicate = await prisma.receipt.findUnique({
-    where: {
-      organizationId_receiptNumber: {
-        organizationId: ctx.organizationId,
-        receiptNumber,
+  if (providedReceiptNumber) {
+    const duplicate = await prisma.receipt.findUnique({
+      where: {
+        organizationId_receiptNumber: {
+          organizationId: ctx.organizationId,
+          receiptNumber: providedReceiptNumber,
+        },
       },
-    },
-    select: { id: true },
-  });
-  if (duplicate) throw new ConflictError(`Số phiếu thu "${receiptNumber}" đã tồn tại`);
+      select: { id: true },
+    });
+    if (duplicate) throw new ConflictError(`Số phiếu thu "${providedReceiptNumber}" đã tồn tại`);
+  }
 
   return prisma.$transaction(async (tx) => {
+    const receiptNumber =
+      providedReceiptNumber ??
+      (await nextDocumentNumber(tx, ctx.organizationId, "RC", (start, end) =>
+        tx.receipt.count({
+          where: {
+            organizationId: ctx.organizationId,
+            createdAt: { gte: start, lt: end },
+          },
+        }),
+      ));
+
     const receipt = await tx.receipt.create({
       data: {
         organizationId: ctx.organizationId,
@@ -230,11 +234,17 @@ export async function confirmReceipt(ctx: AuthContext, receiptId: string) {
   }
 
   // Per-invoice guard: allocation must not exceed the CURRENT outstanding.
+  // Outstanding of every referenced invoice is loaded in one batch
+  // (was one query per allocation — N+1).
+  const outstandingByInvoice = await outstandingOfSalesInvoices(
+    ctx.organizationId,
+    receipt.allocations.map((allocation) => allocation.salesInvoiceId),
+  );
   for (const allocation of receipt.allocations) {
-    const outstanding = await outstandingOfSalesInvoice(
-      ctx.organizationId,
-      allocation.salesInvoiceId,
-    );
+    const outstanding = outstandingByInvoice.get(allocation.salesInvoiceId);
+    if (outstanding === undefined) {
+      throw new NotFoundError("Hóa đơn", allocation.salesInvoiceId);
+    }
     if (d(allocation.amount).greaterThan(outstanding)) {
       throw new ValidationError(
         `Phân bổ ${allocation.amount.toString()} vượt số còn phải thu (${outstanding.toString()}) của hóa đơn ${allocation.salesInvoice.invoiceNumber}`,

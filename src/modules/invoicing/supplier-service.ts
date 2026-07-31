@@ -115,12 +115,20 @@ export function paidAmountOfSupplierInvoice(invoice: {
   return paid;
 }
 
-export async function outstandingOfSupplierInvoice(
+/**
+ * Outstanding (incl. VAT) of many supplier invoices in ONE query.
+ * Returns a map keyed by invoice id; ids not found (or cross-org) are simply
+ * absent — callers decide whether that is an error.
+ */
+export async function outstandingOfSupplierInvoices(
   organizationId: string,
-  supplierInvoiceId: string,
-): Promise<Decimal> {
-  const invoice = await prisma.supplierInvoice.findFirst({
-    where: { id: supplierInvoiceId, organizationId },
+  supplierInvoiceIds: string[],
+): Promise<Map<string, Decimal>> {
+  const ids = [...new Set(supplierInvoiceIds)];
+  if (ids.length === 0) return new Map();
+
+  const invoices = await prisma.supplierInvoice.findMany({
+    where: { id: { in: ids }, organizationId },
     include: {
       paymentAllocations: {
         include: { supplierPayment: { select: { status: true } } },
@@ -130,8 +138,26 @@ export async function outstandingOfSupplierInvoice(
       },
     },
   });
-  if (!invoice) throw new NotFoundError("Hóa đơn nhà cung cấp", supplierInvoiceId);
-  return d(invoice.totalIncludingTax).minus(paidAmountOfSupplierInvoice(invoice));
+  return new Map(
+    invoices.map((invoice) => [
+      invoice.id,
+      d(invoice.totalIncludingTax).minus(paidAmountOfSupplierInvoice(invoice)),
+    ]),
+  );
+}
+
+export async function outstandingOfSupplierInvoice(
+  organizationId: string,
+  supplierInvoiceId: string,
+): Promise<Decimal> {
+  const outstanding = await outstandingOfSupplierInvoices(organizationId, [
+    supplierInvoiceId,
+  ]);
+  const value = outstanding.get(supplierInvoiceId);
+  if (value === undefined) {
+    throw new NotFoundError("Hóa đơn nhà cung cấp", supplierInvoiceId);
+  }
+  return value;
 }
 
 export async function createSupplierInvoice(

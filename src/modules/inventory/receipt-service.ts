@@ -95,31 +95,35 @@ export async function createReceipt(
   const receiptDate = parseDateInput(data.receiptDate);
   if (!receiptDate) throw new ValidationError("Ngày nhận hàng không hợp lệ");
 
-  const receiptNumber =
-    data.receiptNumber?.trim() ||
-    (await nextDocumentNumber("GR", (start, end) =>
-      prisma.goodsReceipt.count({
-        where: {
-          organizationId: ctx.organizationId,
-          createdAt: { gte: start, lt: end },
-        },
-      }),
-    ));
+  const providedReceiptNumber = data.receiptNumber?.trim() || null;
 
-  const duplicate = await prisma.goodsReceipt.findUnique({
-    where: {
-      organizationId_receiptNumber: {
-        organizationId: ctx.organizationId,
-        receiptNumber,
+  if (providedReceiptNumber) {
+    const duplicate = await prisma.goodsReceipt.findUnique({
+      where: {
+        organizationId_receiptNumber: {
+          organizationId: ctx.organizationId,
+          receiptNumber: providedReceiptNumber,
+        },
       },
-    },
-    select: { id: true },
-  });
-  if (duplicate) {
-    throw new ConflictError(`Số phiếu nhận "${receiptNumber}" đã tồn tại`);
+      select: { id: true },
+    });
+    if (duplicate) {
+      throw new ConflictError(`Số phiếu nhận "${providedReceiptNumber}" đã tồn tại`);
+    }
   }
 
   return prisma.$transaction(async (tx) => {
+    const receiptNumber =
+      providedReceiptNumber ??
+      (await nextDocumentNumber(tx, ctx.organizationId, "GR", (start, end) =>
+        tx.goodsReceipt.count({
+          where: {
+            organizationId: ctx.organizationId,
+            createdAt: { gte: start, lt: end },
+          },
+        }),
+      ));
+
     const receipt = await tx.goodsReceipt.create({
       data: {
         organizationId: ctx.organizationId,
@@ -445,27 +449,31 @@ export async function cancelReceipt(
   }
 
   // Quantity guard: cancelling must not push net received below what has
-  // already been returned to the supplier for any line.
+  // already been returned to the supplier for any line. One grouped query
+  // for every line of the receipt (was one query per line — N+1).
   if (receipt.status === "CONFIRMED") {
+    const grouped = await prisma.itemMovement.groupBy({
+      by: ["tenderItemId", "movementType"],
+      where: {
+        organizationId: ctx.organizationId,
+        tenderItemId: { in: receipt.items.map((item) => item.tenderItemId) },
+        status: "CONFIRMED",
+        movementType: { in: ["SUPPLIER_RECEIPT", "SUPPLIER_RETURN"] },
+      },
+      _sum: { quantity: true },
+    });
+    const totals = new Map<string, ReturnType<typeof d>>();
+    for (const row of grouped) {
+      totals.set(
+        `${row.tenderItemId}:${row.movementType}`,
+        d(row._sum.quantity ?? 0),
+      );
+    }
     for (const item of receipt.items) {
-      const grouped = await prisma.itemMovement.groupBy({
-        by: ["movementType"],
-        where: {
-          organizationId: ctx.organizationId,
-          tenderItemId: item.tenderItemId,
-          status: "CONFIRMED",
-          movementType: { in: ["SUPPLIER_RECEIPT", "SUPPLIER_RETURN"] },
-        },
-        _sum: { quantity: true },
-      });
-      const received = d(
-        grouped.find((row) => row.movementType === "SUPPLIER_RECEIPT")?._sum
-          .quantity ?? 0,
-      );
-      const returned = d(
-        grouped.find((row) => row.movementType === "SUPPLIER_RETURN")?._sum
-          .quantity ?? 0,
-      );
+      const received =
+        totals.get(`${item.tenderItemId}:SUPPLIER_RECEIPT`) ?? d(0);
+      const returned =
+        totals.get(`${item.tenderItemId}:SUPPLIER_RETURN`) ?? d(0);
       if (received.minus(d(item.quantity)).lessThan(returned)) {
         throw new InvalidStateError(
           `Không thể hủy: hàng "${item.tenderItem.itemCode}" đã trả nhà cung cấp nhiều hơn phần nhận còn lại`,
@@ -496,16 +504,18 @@ export async function cancelReceipt(
     });
 
     // Serials from this receipt vanish with it (they never existed
-    // business-wise); their serial-movement rows cascade.
-    for (const item of receipt.items) {
-      if (item.serialNumbers.length > 0) {
-        await tx.serialNumber.deleteMany({
-          where: {
-            goodsReceiptItemId: item.id,
-            status: "IN_STOCK",
-          },
-        });
-      }
+    // business-wise); their serial-movement rows cascade. Single batched
+    // delete across every line (was one delete per line).
+    const serialItemIds = receipt.items
+      .filter((item) => item.serialNumbers.length > 0)
+      .map((item) => item.id);
+    if (serialItemIds.length > 0) {
+      await tx.serialNumber.deleteMany({
+        where: {
+          goodsReceiptItemId: { in: serialItemIds },
+          status: "IN_STOCK",
+        },
+      });
     }
 
     await writeAuditLog(tx, ctx, {

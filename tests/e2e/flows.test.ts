@@ -186,4 +186,33 @@ describe("critical E2E flows", () => {
     expect(page.url()).toContain("/login");
     await page.close();
   });
+
+  it("serves security headers on every response (production build)", async () => {
+    const response = await fetch(`${BASE}/login`);
+    expect(response.status).toBe(200);
+
+    const csp = response.headers.get("content-security-policy") ?? "";
+    expect(csp).toContain("default-src 'self'");
+    expect(csp).toContain("frame-ancestors 'none'");
+    expect(csp).toContain("object-src 'none'");
+    // production build must NOT allow eval
+    expect(csp).not.toContain("unsafe-eval");
+
+    expect(response.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(response.headers.get("x-frame-options")).toBe("DENY");
+    expect(response.headers.get("referrer-policy")).toBe(
+      "strict-origin-when-cross-origin",
+    );
+    expect(response.headers.get("strict-transport-security")).toContain(
+      "max-age=",
+    );
+    expect(response.headers.get("x-powered-by")).toBeNull();
+  });
+
+  it("health probe answers without a session (for Docker/Coolify)", async () => {
+    const response = await fetch(`${BASE}/api/health`, { redirect: "manual" });
+    expect(response.status).toBe(200); // no redirect to /login
+    const body = (await response.json()) as { status: string; db: string };
+    expect(body).toEqual({ status: "ok", db: "up" });
+  });
 });

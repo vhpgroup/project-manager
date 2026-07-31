@@ -11,6 +11,7 @@ export type AppErrorCode =
   | "VALIDATION_FAILED"
   | "CONFLICT"
   | "INVALID_STATE"
+  | "RATE_LIMITED"
   | "INTERNAL";
 
 export class AppError extends Error {
@@ -78,6 +79,25 @@ export class ConflictError extends AppError {
 export class InvalidStateError extends AppError {
   constructor(message: string, details?: unknown) {
     super("INVALID_STATE", message, 409, details);
+  }
+}
+
+/**
+ * Too many attempts in a time window (e.g. repeated failed logins).
+ * `retryAfterSeconds` tells the caller how long to back off.
+ */
+export class RateLimitError extends AppError {
+  readonly retryAfterSeconds: number;
+
+  constructor(retryAfterSeconds: number, message?: string) {
+    const minutes = Math.max(1, Math.ceil(retryAfterSeconds / 60));
+    super(
+      "RATE_LIMITED",
+      message ??
+        `Quá nhiều lần thử không thành công. Vui lòng thử lại sau ${minutes} phút.`,
+      429,
+    );
+    this.retryAfterSeconds = retryAfterSeconds;
   }
 }
 

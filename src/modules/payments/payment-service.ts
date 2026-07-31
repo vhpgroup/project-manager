@@ -12,7 +12,7 @@ import type { AuthContext } from "@/modules/permissions/service";
 import { assertPermission } from "@/modules/permissions/service";
 import { emptyToNull } from "@/modules/customers/validation";
 import { parseDateInput } from "@/modules/tenders/validation";
-import { outstandingOfSupplierInvoice } from "@/modules/invoicing/supplier-service";
+import { outstandingOfSupplierInvoices } from "@/modules/invoicing/supplier-service";
 import {
   setPaymentAllocationsSchema,
   supplierPaymentSchema,
@@ -90,29 +90,33 @@ export async function createSupplierPayment(
   const paymentDate = parseDateInput(data.paymentDate);
   if (!paymentDate) throw new ValidationError("Ngày chi không hợp lệ");
 
-  const paymentNumber =
-    data.paymentNumber?.trim() ||
-    (await nextDocumentNumber("PM", (start, end) =>
-      prisma.supplierPayment.count({
-        where: {
-          organizationId: ctx.organizationId,
-          createdAt: { gte: start, lt: end },
-        },
-      }),
-    ));
+  const providedPaymentNumber = data.paymentNumber?.trim() || null;
 
-  const duplicate = await prisma.supplierPayment.findUnique({
-    where: {
-      organizationId_paymentNumber: {
-        organizationId: ctx.organizationId,
-        paymentNumber,
+  if (providedPaymentNumber) {
+    const duplicate = await prisma.supplierPayment.findUnique({
+      where: {
+        organizationId_paymentNumber: {
+          organizationId: ctx.organizationId,
+          paymentNumber: providedPaymentNumber,
+        },
       },
-    },
-    select: { id: true },
-  });
-  if (duplicate) throw new ConflictError(`Số phiếu chi "${paymentNumber}" đã tồn tại`);
+      select: { id: true },
+    });
+    if (duplicate) throw new ConflictError(`Số phiếu chi "${providedPaymentNumber}" đã tồn tại`);
+  }
 
   return prisma.$transaction(async (tx) => {
+    const paymentNumber =
+      providedPaymentNumber ??
+      (await nextDocumentNumber(tx, ctx.organizationId, "PM", (start, end) =>
+        tx.supplierPayment.count({
+          where: {
+            organizationId: ctx.organizationId,
+            createdAt: { gte: start, lt: end },
+          },
+        }),
+      ));
+
     const payment = await tx.supplierPayment.create({
       data: {
         organizationId: ctx.organizationId,
@@ -233,11 +237,21 @@ export async function confirmSupplierPayment(
     throw new InvalidStateError("Chỉ phiếu chi ở trạng thái nháp mới xác nhận được");
   }
 
+  // Per-invoice guard: allocation must not exceed the CURRENT outstanding.
+  // Outstanding of every referenced invoice is loaded in one batch
+  // (was one query per allocation — N+1).
+  const outstandingByInvoice = await outstandingOfSupplierInvoices(
+    ctx.organizationId,
+    payment.allocations.map((allocation) => allocation.supplierInvoiceId),
+  );
   for (const allocation of payment.allocations) {
-    const outstanding = await outstandingOfSupplierInvoice(
-      ctx.organizationId,
-      allocation.supplierInvoiceId,
-    );
+    const outstanding = outstandingByInvoice.get(allocation.supplierInvoiceId);
+    if (outstanding === undefined) {
+      throw new NotFoundError(
+        "Hóa đơn nhà cung cấp",
+        allocation.supplierInvoiceId,
+      );
+    }
     if (d(allocation.amount).greaterThan(outstanding)) {
       throw new ValidationError(
         `Phân bổ ${allocation.amount.toString()} vượt số còn phải trả (${outstanding.toString()}) của hóa đơn ${allocation.supplierInvoice.invoiceNumber}`,

@@ -167,29 +167,33 @@ export async function createDirectCost(
     if (!supplier) throw new ValidationError("Nhà cung cấp không hợp lệ");
   }
 
-  const costNumber =
-    data.costNumber?.trim() ||
-    (await nextDocumentNumber("DC", (start, end) =>
-      prisma.directCost.count({
-        where: {
-          organizationId: ctx.organizationId,
-          createdAt: { gte: start, lt: end },
-        },
-      }),
-    ));
+  const providedCostNumber = data.costNumber?.trim() || null;
 
-  const duplicate = await prisma.directCost.findUnique({
-    where: {
-      organizationId_costNumber: {
-        organizationId: ctx.organizationId,
-        costNumber,
+  if (providedCostNumber) {
+    const duplicate = await prisma.directCost.findUnique({
+      where: {
+        organizationId_costNumber: {
+          organizationId: ctx.organizationId,
+          costNumber: providedCostNumber,
+        },
       },
-    },
-    select: { id: true },
-  });
-  if (duplicate) throw new ConflictError(`Số chi phí "${costNumber}" đã tồn tại`);
+      select: { id: true },
+    });
+    if (duplicate) throw new ConflictError(`Số chi phí "${providedCostNumber}" đã tồn tại`);
+  }
 
   return prisma.$transaction(async (tx) => {
+    const costNumber =
+      providedCostNumber ??
+      (await nextDocumentNumber(tx, ctx.organizationId, "DC", (start, end) =>
+        tx.directCost.count({
+          where: {
+            organizationId: ctx.organizationId,
+            createdAt: { gte: start, lt: end },
+          },
+        }),
+      ));
+
     const cost = await tx.directCost.create({
       data: {
         organizationId: ctx.organizationId,

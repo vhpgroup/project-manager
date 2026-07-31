@@ -128,29 +128,33 @@ export async function createOrder(ctx: AuthContext, input: PurchaseOrderInput) {
   const orderDate = parseDateInput(data.orderDate);
   if (!orderDate) throw new ValidationError("Ngày đặt hàng không hợp lệ");
 
-  const orderNumber =
-    data.orderNumber?.trim() ||
-    (await nextDocumentNumber("PO", (start, end) =>
-      prisma.purchaseOrder.count({
-        where: {
-          organizationId: ctx.organizationId,
-          createdAt: { gte: start, lt: end },
-        },
-      }),
-    ));
+  const providedOrderNumber = data.orderNumber?.trim() || null;
 
-  const duplicate = await prisma.purchaseOrder.findUnique({
-    where: {
-      organizationId_orderNumber: {
-        organizationId: ctx.organizationId,
-        orderNumber,
+  if (providedOrderNumber) {
+    const duplicate = await prisma.purchaseOrder.findUnique({
+      where: {
+        organizationId_orderNumber: {
+          organizationId: ctx.organizationId,
+          orderNumber: providedOrderNumber,
+        },
       },
-    },
-    select: { id: true },
-  });
-  if (duplicate) throw new ConflictError(`Số đơn mua "${orderNumber}" đã tồn tại`);
+      select: { id: true },
+    });
+    if (duplicate) throw new ConflictError(`Số đơn mua "${providedOrderNumber}" đã tồn tại`);
+  }
 
   return prisma.$transaction(async (tx) => {
+    const orderNumber =
+      providedOrderNumber ??
+      (await nextDocumentNumber(tx, ctx.organizationId, "PO", (start, end) =>
+        tx.purchaseOrder.count({
+          where: {
+            organizationId: ctx.organizationId,
+            createdAt: { gte: start, lt: end },
+          },
+        }),
+      ));
+
     const order = await tx.purchaseOrder.create({
       data: {
         organizationId: ctx.organizationId,

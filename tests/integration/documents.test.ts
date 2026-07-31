@@ -69,6 +69,62 @@ describe("documents", () => {
     ).rejects.toThrow(ValidationError);
   });
 
+  it("whitelists file types: blocks executables/HTML and MIME↔extension mismatch", async () => {
+    const { ctx } = await setupStockedTender();
+    const content = Buffer.from("nội dung bất kỳ");
+
+    // extension not on the whitelist → rejected outright
+    await expect(
+      uploadDocument(ctx, {
+        fileName: "virus.exe",
+        mimeType: "application/octet-stream",
+        content,
+      }),
+    ).rejects.toThrow(/không được hỗ trợ/);
+    await expect(
+      uploadDocument(ctx, {
+        fileName: "trang.html",
+        mimeType: "text/html",
+        content,
+      }),
+    ).rejects.toThrow(/không được hỗ trợ/);
+    // double extension does not sneak through
+    await expect(
+      uploadDocument(ctx, {
+        fileName: "hoa-don.pdf.exe",
+        mimeType: "application/pdf",
+        content,
+      }),
+    ).rejects.toThrow(/không được hỗ trợ/);
+    // whitelisted extension but a lying, specific MIME → rejected
+    await expect(
+      uploadDocument(ctx, {
+        fileName: "bao-cao.pdf",
+        mimeType: "text/html",
+        content,
+      }),
+    ).rejects.toThrow(/không khớp phần mở rộng/);
+
+    // whitelisted extension + generic MIME (browser didn't sniff) → accepted,
+    // stored with the extension's canonical type
+    const stored = await uploadDocument(ctx, {
+      fileName: "bảng kê Quý 3.XLSX",
+      mimeType: "application/octet-stream",
+      content,
+    });
+    expect(stored.mimeType).toBe(
+      "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    );
+
+    // hóa đơn điện tử XML đi qua bình thường
+    const xmlInvoice = await uploadDocument(ctx, {
+      fileName: "hoadon-dientu.xml",
+      mimeType: "text/xml",
+      content,
+    });
+    expect(xmlInvoice.mimeType).toBe("text/xml");
+  });
+
   it("RBAC + org isolation: VIEWER cannot upload; org B cannot download org A's file", async () => {
     const { ctx, tenderId } = await setupStockedTender();
 

@@ -1,6 +1,10 @@
 import { beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { prisma } from "@/lib/db";
-import { InvalidCredentialsError } from "@/lib/errors";
+import { InvalidCredentialsError, RateLimitError } from "@/lib/errors";
+import {
+  MAX_FAILURES_PER_EMAIL,
+  resetLoginRateLimiter,
+} from "@/modules/auth/rate-limit";
 import {
   authenticateWithPassword,
   revokeSession,
@@ -20,6 +24,7 @@ describe("authentication flow", () => {
 
   beforeEach(async () => {
     await resetBusinessData();
+    resetLoginRateLimiter();
   });
 
   it("logs in with correct credentials and creates a validated session", async () => {
@@ -145,5 +150,73 @@ describe("authentication flow", () => {
       data: { isActive: false },
     });
     expect(await validateSession(token)).toBeNull();
+  });
+
+  it("locks an email out after repeated failures — even with the right password", async () => {
+    const org = await createTestOrganization();
+    const { email, password } = await createTestUser({
+      organizationId: org.id,
+      roleCodes: ["VIEWER"],
+    });
+
+    for (let i = 0; i < MAX_FAILURES_PER_EMAIL; i += 1) {
+      await expect(
+        authenticateWithPassword(email, "wrong-password"),
+      ).rejects.toThrow(InvalidCredentialsError);
+    }
+
+    // budget exhausted → blocked before credentials are even checked
+    await expect(authenticateWithPassword(email, password)).rejects.toThrow(
+      RateLimitError,
+    );
+
+    // blocked attempts add no audit rows beyond the counted failures
+    expect(
+      await prisma.auditLog.count({ where: { action: "auth.login_failed" } }),
+    ).toBe(MAX_FAILURES_PER_EMAIL);
+    expect(await prisma.session.count()).toBe(0);
+  });
+
+  it("lockout of one email does not affect another user", async () => {
+    const org = await createTestOrganization();
+    const locked = await createTestUser({
+      organizationId: org.id,
+      roleCodes: ["VIEWER"],
+    });
+    const other = await createTestUser({
+      organizationId: org.id,
+      roleCodes: ["VIEWER"],
+    });
+
+    for (let i = 0; i < MAX_FAILURES_PER_EMAIL; i += 1) {
+      await expect(
+        authenticateWithPassword(locked.email, "wrong-password"),
+      ).rejects.toThrow(InvalidCredentialsError);
+    }
+
+    const result = await authenticateWithPassword(other.email, other.password);
+    expect(result.token).toBeTruthy();
+  });
+
+  it("a successful login resets the failure budget for that email", async () => {
+    const org = await createTestOrganization();
+    const { email, password } = await createTestUser({
+      organizationId: org.id,
+      roleCodes: ["VIEWER"],
+    });
+
+    for (let i = 0; i < MAX_FAILURES_PER_EMAIL - 1; i += 1) {
+      await expect(
+        authenticateWithPassword(email, "wrong-password"),
+      ).rejects.toThrow(InvalidCredentialsError);
+    }
+
+    await authenticateWithPassword(email, password);
+
+    // budget is fresh again: a further wrong attempt fails on credentials,
+    // not on the rate limiter
+    await expect(
+      authenticateWithPassword(email, "wrong-password"),
+    ).rejects.toThrow(InvalidCredentialsError);
   });
 });

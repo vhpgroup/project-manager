@@ -11,6 +11,7 @@ import { assertPermission } from "@/modules/permissions/service";
 import { emptyToNull } from "@/modules/customers/validation";
 import type { Prisma } from "@/generated/prisma";
 import { computeItemMoney } from "./money";
+import { assertTenderStatusTransition } from "./status";
 import {
   parseDateInput,
   tenderItemSchema,
@@ -251,6 +252,27 @@ export async function setTenderStatus(
   });
   if (!current) throw new NotFoundError("Gói thầu", tenderId);
   if (current.status === parsed) return;
+
+  assertTenderStatusTransition(current.status, parsed);
+
+  // Cancelling a tender with a live (CONFIRMED) contract would orphan a
+  // contractual obligation — the contract must be cancelled first.
+  if (parsed === "CANCELLED") {
+    const confirmedContract = await prisma.contract.findFirst({
+      where: {
+        tenderId: current.id,
+        organizationId: ctx.organizationId,
+        status: "CONFIRMED",
+      },
+      select: { contractNumber: true },
+    });
+    if (confirmedContract) {
+      throw new InvalidStateError(
+        `Gói thầu còn hợp đồng ${confirmedContract.contractNumber} đang hiệu lực. ` +
+          `Hủy hợp đồng trước khi hủy gói thầu.`,
+      );
+    }
+  }
 
   await prisma.$transaction(async (tx) => {
     await tx.tender.update({
@@ -557,13 +579,39 @@ export async function updateTenderItem(
 
 /**
  * Hard-delete is only allowed while the item has no business activity.
- * From Phase 2 onward this check extends to allocations/movements/etc.
+ * Checks EVERY relation that references the item (single query via _count):
+ * amendments, purchase plans/allocations, receipts, returns, movements,
+ * serials, deliveries, acceptances, invoices, cost allocations. If a new
+ * relation is added to `TenderItem` in schema.prisma, add it here too
+ * (renames are caught by the compiler — the select is typed).
  */
 async function itemHasActivity(itemId: string): Promise<boolean> {
-  const amendmentRefs = await prisma.contractAmendmentItem.count({
-    where: { tenderItemId: itemId },
+  const item = await prisma.tenderItem.findUnique({
+    where: { id: itemId },
+    select: {
+      _count: {
+        select: {
+          amendmentItems: true,
+          planItems: true,
+          allocations: true,
+          receiptItems: true,
+          returnItems: true,
+          movements: true,
+          serialNumbers: true,
+          deliveryItems: true,
+          customerReturnItems: true,
+          acceptanceItems: true,
+          acceptanceAdjustments: true,
+          salesInvoiceItems: true,
+          supplierInvoiceItems: true,
+          costAllocations: true,
+          directCosts: true,
+        },
+      },
+    },
   });
-  return amendmentRefs > 0;
+  if (!item) return false;
+  return Object.values(item._count).some((count) => count > 0);
 }
 
 export async function deleteTenderItem(ctx: AuthContext, itemId: string) {

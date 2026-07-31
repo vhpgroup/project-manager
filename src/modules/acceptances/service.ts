@@ -100,31 +100,35 @@ export async function createAcceptance(
   const acceptanceDate = parseDateInput(data.acceptanceDate);
   if (!acceptanceDate) throw new ValidationError("Ngày nghiệm thu không hợp lệ");
 
-  const acceptanceNumber =
-    data.acceptanceNumber?.trim() ||
-    (await nextDocumentNumber("AC", (start, end) =>
-      prisma.acceptanceRecord.count({
-        where: {
-          organizationId: ctx.organizationId,
-          createdAt: { gte: start, lt: end },
-        },
-      }),
-    ));
+  const providedAcceptanceNumber = data.acceptanceNumber?.trim() || null;
 
-  const duplicate = await prisma.acceptanceRecord.findUnique({
-    where: {
-      organizationId_acceptanceNumber: {
-        organizationId: ctx.organizationId,
-        acceptanceNumber,
+  if (providedAcceptanceNumber) {
+    const duplicate = await prisma.acceptanceRecord.findUnique({
+      where: {
+        organizationId_acceptanceNumber: {
+          organizationId: ctx.organizationId,
+          acceptanceNumber: providedAcceptanceNumber,
+        },
       },
-    },
-    select: { id: true },
-  });
-  if (duplicate) {
-    throw new ConflictError(`Số biên bản "${acceptanceNumber}" đã tồn tại`);
+      select: { id: true },
+    });
+    if (duplicate) {
+      throw new ConflictError(`Số biên bản "${providedAcceptanceNumber}" đã tồn tại`);
+    }
   }
 
   return prisma.$transaction(async (tx) => {
+    const acceptanceNumber =
+      providedAcceptanceNumber ??
+      (await nextDocumentNumber(tx, ctx.organizationId, "AC", (start, end) =>
+        tx.acceptanceRecord.count({
+          where: {
+            organizationId: ctx.organizationId,
+            createdAt: { gte: start, lt: end },
+          },
+        }),
+      ));
+
     const record = await tx.acceptanceRecord.create({
       data: {
         organizationId: ctx.organizationId,
@@ -366,31 +370,35 @@ export async function createAdjustment(
   const adjustmentDate = parseDateInput(data.adjustmentDate);
   if (!adjustmentDate) throw new ValidationError("Ngày điều chỉnh không hợp lệ");
 
-  const adjustmentNumber =
-    data.adjustmentNumber?.trim() ||
-    (await nextDocumentNumber("AA", (start, end) =>
-      prisma.acceptanceAdjustment.count({
-        where: {
-          organizationId: ctx.organizationId,
-          createdAt: { gte: start, lt: end },
-        },
-      }),
-    ));
+  const providedAdjustmentNumber = data.adjustmentNumber?.trim() || null;
 
-  const duplicate = await prisma.acceptanceAdjustment.findUnique({
-    where: {
-      organizationId_adjustmentNumber: {
-        organizationId: ctx.organizationId,
-        adjustmentNumber,
+  if (providedAdjustmentNumber) {
+    const duplicate = await prisma.acceptanceAdjustment.findUnique({
+      where: {
+        organizationId_adjustmentNumber: {
+          organizationId: ctx.organizationId,
+          adjustmentNumber: providedAdjustmentNumber,
+        },
       },
-    },
-    select: { id: true },
-  });
-  if (duplicate) {
-    throw new ConflictError(`Số điều chỉnh "${adjustmentNumber}" đã tồn tại`);
+      select: { id: true },
+    });
+    if (duplicate) {
+      throw new ConflictError(`Số điều chỉnh "${providedAdjustmentNumber}" đã tồn tại`);
+    }
   }
 
   return prisma.$transaction(async (tx) => {
+    const adjustmentNumber =
+      providedAdjustmentNumber ??
+      (await nextDocumentNumber(tx, ctx.organizationId, "AA", (start, end) =>
+        tx.acceptanceAdjustment.count({
+          where: {
+            organizationId: ctx.organizationId,
+            createdAt: { gte: start, lt: end },
+          },
+        }),
+      ));
+
     const adjustment = await tx.acceptanceAdjustment.create({
       data: {
         organizationId: ctx.organizationId,

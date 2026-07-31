@@ -54,29 +54,33 @@ export async function createPlan(
   });
   if (!tender) throw new NotFoundError("Gói thầu", tenderId);
 
-  const planNumber =
-    data.planNumber?.trim() ||
-    (await nextDocumentNumber("PP", (start, end) =>
-      prisma.purchasePlan.count({
-        where: {
-          organizationId: ctx.organizationId,
-          createdAt: { gte: start, lt: end },
-        },
-      }),
-    ));
+  const providedPlanNumber = data.planNumber?.trim() || null;
 
-  const duplicate = await prisma.purchasePlan.findUnique({
-    where: {
-      organizationId_planNumber: {
-        organizationId: ctx.organizationId,
-        planNumber,
+  if (providedPlanNumber) {
+    const duplicate = await prisma.purchasePlan.findUnique({
+      where: {
+        organizationId_planNumber: {
+          organizationId: ctx.organizationId,
+          planNumber: providedPlanNumber,
+        },
       },
-    },
-    select: { id: true },
-  });
-  if (duplicate) throw new ConflictError(`Số kế hoạch "${planNumber}" đã tồn tại`);
+      select: { id: true },
+    });
+    if (duplicate) throw new ConflictError(`Số kế hoạch "${providedPlanNumber}" đã tồn tại`);
+  }
 
   return prisma.$transaction(async (tx) => {
+    const planNumber =
+      providedPlanNumber ??
+      (await nextDocumentNumber(tx, ctx.organizationId, "PP", (start, end) =>
+        tx.purchasePlan.count({
+          where: {
+            organizationId: ctx.organizationId,
+            createdAt: { gte: start, lt: end },
+          },
+        }),
+      ));
+
     const plan = await tx.purchasePlan.create({
       data: {
         organizationId: ctx.organizationId,

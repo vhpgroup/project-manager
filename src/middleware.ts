@@ -1,7 +1,8 @@
 import { NextResponse, type NextRequest } from "next/server";
 
 const SESSION_COOKIE_NAME = "session";
-const PUBLIC_PATHS = ["/login", "/forbidden"];
+// /api/health: probes (Docker HEALTHCHECK, Coolify) carry no session cookie.
+const PUBLIC_PATHS = ["/login", "/forbidden", "/api/health"];
 
 /**
  * UX-level gate only: redirects unauthenticated visitors to /login.

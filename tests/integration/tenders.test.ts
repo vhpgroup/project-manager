@@ -1,12 +1,23 @@
 import { beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { AuthorizationError, ConflictError, NotFoundError } from "@/lib/errors";
+import {
+  AuthorizationError,
+  ConflictError,
+  InvalidStateError,
+  NotFoundError,
+} from "@/lib/errors";
+import { cancelContract, confirmContract, createContract } from "@/modules/contracts/service";
 import { createCustomer } from "@/modules/customers/service";
+import { addPlanItem, createPlan } from "@/modules/purchasing/plan-service";
+import { createSupplier } from "@/modules/suppliers/service";
 import {
   addTenderItem,
   addTenderLot,
   createTender,
+  deleteTenderItem,
   getTenderById,
+  listTenderItems,
   listTenders,
+  setTenderStatus,
   updateTenderItem,
 } from "@/modules/tenders/service";
 import { getReconciliationTable } from "@/modules/tenders/reconciliation";
@@ -213,5 +224,123 @@ describe("tender management", () => {
     const paged = await listTenders(pmCtx, { page: 2, pageSize: 2 });
     expect(paged.tenders).toHaveLength(2);
     expect(paged.total).toBe(5);
+  });
+
+  it("enforces the tender status state machine (CANCELLED is terminal)", async () => {
+    const { pmCtx, customerId } = await setupOrgWithPm();
+    const tender = await createTender(pmCtx, {
+      code: "GT-STATE",
+      name: "Gói kiểm thử trạng thái",
+      customerId,
+    });
+
+    // ACTIVE → COMPLETED → ACTIVE (reopen) are legal
+    await setTenderStatus(pmCtx, tender.id, "COMPLETED");
+    await setTenderStatus(pmCtx, tender.id, "ACTIVE");
+
+    // COMPLETED → CANCELLED is not a legal transition
+    await setTenderStatus(pmCtx, tender.id, "COMPLETED");
+    await expect(
+      setTenderStatus(pmCtx, tender.id, "CANCELLED"),
+    ).rejects.toThrow(InvalidStateError);
+
+    // ACTIVE → CANCELLED is legal…
+    await setTenderStatus(pmCtx, tender.id, "ACTIVE");
+    await setTenderStatus(pmCtx, tender.id, "CANCELLED");
+
+    // …but CANCELLED never comes back
+    await expect(setTenderStatus(pmCtx, tender.id, "ACTIVE")).rejects.toThrow(
+      InvalidStateError,
+    );
+    await expect(
+      setTenderStatus(pmCtx, tender.id, "COMPLETED"),
+    ).rejects.toThrow(InvalidStateError);
+
+    const reloaded = await getTenderById(pmCtx, tender.id);
+    expect(reloaded.status).toBe("CANCELLED");
+  });
+
+  it("blocks cancelling a tender while a contract is CONFIRMED", async () => {
+    const { pmCtx, customerId } = await setupOrgWithPm();
+    const tender = await createTender(pmCtx, {
+      code: "GT-HUY-HD",
+      name: "Gói có hợp đồng hiệu lực",
+      customerId,
+    });
+    await addTenderItem(pmCtx, tender.id, {
+      itemCode: "HH-01",
+      itemName: "Thiết bị",
+      unit: "Cái",
+      contractQuantity: "1",
+      unitPriceExcludingTax: "1000000",
+      taxRate: "10",
+    });
+    const contract = await createContract(pmCtx, tender.id, {
+      contractNumber: "HĐ-2026/GUARD",
+    });
+    await confirmContract(pmCtx, contract.id);
+
+    await expect(
+      setTenderStatus(pmCtx, tender.id, "CANCELLED"),
+    ).rejects.toThrow(InvalidStateError);
+
+    // after the contract is cancelled, the tender can be cancelled
+    await cancelContract(pmCtx, contract.id, "Kiểm thử hủy gói");
+    await setTenderStatus(pmCtx, tender.id, "CANCELLED");
+    const reloaded = await getTenderById(pmCtx, tender.id);
+    expect(reloaded.status).toBe("CANCELLED");
+  });
+
+  it("blocks deleting an item that has purchasing activity", async () => {
+    const { orgId, pmCtx, customerId } = await setupOrgWithPm();
+    const tender = await createTender(pmCtx, {
+      code: "GT-XOA-HH",
+      name: "Gói kiểm thử xóa hàng hóa",
+      customerId,
+    });
+    const busy = await addTenderItem(pmCtx, tender.id, {
+      itemCode: "HH-BUSY",
+      itemName: "Hàng đã lên kế hoạch mua",
+      unit: "Cái",
+      contractQuantity: "5",
+      unitPriceExcludingTax: "2000000",
+      taxRate: "10",
+    });
+    const idle = await addTenderItem(pmCtx, tender.id, {
+      itemCode: "HH-IDLE",
+      itemName: "Hàng chưa có hoạt động",
+      unit: "Cái",
+      contractQuantity: "3",
+      unitPriceExcludingTax: "500000",
+      taxRate: "8",
+    });
+
+    // purchasing user (same org) references the item in a purchase plan —
+    // no contract exists, so the old amendment-only check missed this
+    const { user: buyer } = await createTestUser({
+      organizationId: orgId,
+      roleCodes: ["PURCHASING"],
+    });
+    const buyerCtx = await buildAuthContext(buyer.id);
+    const supplier = await createSupplier(buyerCtx, {
+      code: "NCC-XOA",
+      name: "NCC kiểm thử",
+    });
+    const plan = await createPlan(buyerCtx, tender.id, {});
+    await addPlanItem(buyerCtx, plan.id, {
+      tenderItemId: busy.id,
+      supplierId: supplier.id,
+      plannedQuantity: "5",
+      plannedUnitPriceExcludingTax: "1800000",
+    });
+
+    await expect(deleteTenderItem(pmCtx, busy.id)).rejects.toThrow(
+      InvalidStateError,
+    );
+
+    // an untouched item still deletes cleanly
+    await deleteTenderItem(pmCtx, idle.id);
+    const remaining = await listTenderItems(pmCtx, tender.id);
+    expect(remaining.map((item) => item.itemCode)).toEqual(["HH-BUSY"]);
   });
 });
