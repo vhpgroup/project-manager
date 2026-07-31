@@ -2,7 +2,13 @@
 
 import { useActionState } from "react";
 import type { ActionState } from "@/lib/action-state";
+import { ALLOWED_DOCUMENT_EXTENSIONS } from "@/modules/documents/file-types";
 import { Field, FormError, FormSuccess, SubmitButton, inputClass } from "@/components/form";
+
+// Browser-side hint only — the server whitelist is authoritative.
+const ACCEPT_ATTRIBUTE = ALLOWED_DOCUMENT_EXTENSIONS.map(
+  (extension) => `.${extension}`,
+).join(",");
 
 export function UploadForm({
   action,
@@ -31,6 +37,7 @@ export function UploadForm({
             name="file"
             type="file"
             required
+            accept={ACCEPT_ATTRIBUTE}
             className="block w-full text-sm text-slate-600 file:mr-3 file:rounded-md file:border-0 file:bg-blue-50 file:px-3 file:py-2 file:text-sm file:font-medium file:text-blue-700 hover:file:bg-blue-100"
           />
         </Field>

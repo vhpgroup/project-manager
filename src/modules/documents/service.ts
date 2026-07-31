@@ -6,6 +6,10 @@ import {
 import { writeAuditLog } from "@/modules/audit/service";
 import type { AuthContext } from "@/modules/permissions/service";
 import { assertPermission } from "@/modules/permissions/service";
+import {
+  assertAllowedDocumentFile,
+  resolveDocumentMimeType,
+} from "./file-types";
 import { buildStorageKey, getDocumentStorage } from "./storage";
 
 const MAX_DOCUMENT_BYTES = 20 * 1024 * 1024; // 20 MB
@@ -44,6 +48,7 @@ export async function uploadDocument(
   }
   const fileName = input.fileName.trim();
   if (!fileName) throw new ValidationError("Thiếu tên file");
+  assertAllowedDocumentFile(fileName, input.mimeType);
 
   const storageKey = buildStorageKey(ctx.organizationId, fileName);
   await getDocumentStorage().put(storageKey, input.content);
@@ -54,7 +59,7 @@ export async function uploadDocument(
         organizationId: ctx.organizationId,
         fileName,
         storageKey,
-        mimeType: input.mimeType || "application/octet-stream",
+        mimeType: resolveDocumentMimeType(fileName, input.mimeType),
         sizeBytes: input.content.length,
         category: input.category?.trim() || null,
         description: input.description?.trim() || null,
