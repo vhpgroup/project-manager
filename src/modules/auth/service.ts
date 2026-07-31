@@ -4,6 +4,11 @@ import { InvalidCredentialsError } from "@/lib/errors";
 import { writeAuditLog } from "@/modules/audit/service";
 import type { AuthContext } from "@/modules/permissions/service";
 import { verifyPassword } from "./password";
+import {
+  assertLoginAllowed,
+  clearLoginFailures,
+  recordLoginFailure,
+} from "./rate-limit";
 import { generateSessionToken, hashSessionToken } from "./token";
 
 export interface RequestMeta {
@@ -25,6 +30,10 @@ function sessionTtlMs(): number {
  * Authenticate a user with email + password. On success creates a session and
  * writes an `auth.login` audit entry; on failure writes `auth.login_failed`.
  * Error messages never reveal whether the email exists.
+ *
+ * Brute-force protection: failed attempts are rate-limited per email and per
+ * IP (sliding window). Blocked attempts throw `RateLimitError` before any
+ * credential check runs.
  */
 export async function authenticateWithPassword(
   email: string,
@@ -32,11 +41,14 @@ export async function authenticateWithPassword(
   meta: RequestMeta = {},
 ): Promise<LoginResult> {
   const normalizedEmail = email.trim().toLowerCase();
+  assertLoginAllowed(normalizedEmail, meta.ip);
+
   const user = await prisma.user.findUnique({
     where: { email: normalizedEmail },
   });
 
   const failLogin = async (reason: string): Promise<never> => {
+    recordLoginFailure(normalizedEmail, meta.ip);
     await writeAuditLog(
       prisma,
       user
@@ -58,6 +70,8 @@ export async function authenticateWithPassword(
   if (!verifyPassword(password, user.passwordHash)) {
     return failLogin("wrong_password");
   }
+
+  clearLoginFailures(normalizedEmail);
 
   const token = generateSessionToken();
   const expiresAt = new Date(Date.now() + sessionTtlMs());
