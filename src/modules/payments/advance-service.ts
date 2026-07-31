@@ -117,29 +117,33 @@ export async function createAdvance(ctx: AuthContext, input: AdvanceInput) {
   const advanceDate = parseDateInput(data.advanceDate);
   if (!advanceDate) throw new ValidationError("Ngày không hợp lệ");
 
-  const advanceNumber =
-    data.advanceNumber?.trim() ||
-    (await nextDocumentNumber("AD", (start, end) =>
-      prisma.advance.count({
-        where: {
-          organizationId: ctx.organizationId,
-          createdAt: { gte: start, lt: end },
-        },
-      }),
-    ));
+  const providedAdvanceNumber = data.advanceNumber?.trim() || null;
 
-  const duplicate = await prisma.advance.findUnique({
-    where: {
-      organizationId_advanceNumber: {
-        organizationId: ctx.organizationId,
-        advanceNumber,
+  if (providedAdvanceNumber) {
+    const duplicate = await prisma.advance.findUnique({
+      where: {
+        organizationId_advanceNumber: {
+          organizationId: ctx.organizationId,
+          advanceNumber: providedAdvanceNumber,
+        },
       },
-    },
-    select: { id: true },
-  });
-  if (duplicate) throw new ConflictError(`Số tạm ứng "${advanceNumber}" đã tồn tại`);
+      select: { id: true },
+    });
+    if (duplicate) throw new ConflictError(`Số tạm ứng "${providedAdvanceNumber}" đã tồn tại`);
+  }
 
   return prisma.$transaction(async (tx) => {
+    const advanceNumber =
+      providedAdvanceNumber ??
+      (await nextDocumentNumber(tx, ctx.organizationId, "AD", (start, end) =>
+        tx.advance.count({
+          where: {
+            organizationId: ctx.organizationId,
+            createdAt: { gte: start, lt: end },
+          },
+        }),
+      ));
+
     const advance = await tx.advance.create({
       data: {
         organizationId: ctx.organizationId,

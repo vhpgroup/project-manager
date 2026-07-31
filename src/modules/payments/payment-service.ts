@@ -90,29 +90,33 @@ export async function createSupplierPayment(
   const paymentDate = parseDateInput(data.paymentDate);
   if (!paymentDate) throw new ValidationError("Ngày chi không hợp lệ");
 
-  const paymentNumber =
-    data.paymentNumber?.trim() ||
-    (await nextDocumentNumber("PM", (start, end) =>
-      prisma.supplierPayment.count({
-        where: {
-          organizationId: ctx.organizationId,
-          createdAt: { gte: start, lt: end },
-        },
-      }),
-    ));
+  const providedPaymentNumber = data.paymentNumber?.trim() || null;
 
-  const duplicate = await prisma.supplierPayment.findUnique({
-    where: {
-      organizationId_paymentNumber: {
-        organizationId: ctx.organizationId,
-        paymentNumber,
+  if (providedPaymentNumber) {
+    const duplicate = await prisma.supplierPayment.findUnique({
+      where: {
+        organizationId_paymentNumber: {
+          organizationId: ctx.organizationId,
+          paymentNumber: providedPaymentNumber,
+        },
       },
-    },
-    select: { id: true },
-  });
-  if (duplicate) throw new ConflictError(`Số phiếu chi "${paymentNumber}" đã tồn tại`);
+      select: { id: true },
+    });
+    if (duplicate) throw new ConflictError(`Số phiếu chi "${providedPaymentNumber}" đã tồn tại`);
+  }
 
   return prisma.$transaction(async (tx) => {
+    const paymentNumber =
+      providedPaymentNumber ??
+      (await nextDocumentNumber(tx, ctx.organizationId, "PM", (start, end) =>
+        tx.supplierPayment.count({
+          where: {
+            organizationId: ctx.organizationId,
+            createdAt: { gte: start, lt: end },
+          },
+        }),
+      ));
+
     const payment = await tx.supplierPayment.create({
       data: {
         organizationId: ctx.organizationId,

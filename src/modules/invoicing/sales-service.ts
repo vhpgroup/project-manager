@@ -150,29 +150,33 @@ export async function createSalesInvoice(
   const invoiceDate = parseDateInput(data.invoiceDate);
   if (!invoiceDate) throw new ValidationError("Ngày hóa đơn không hợp lệ");
 
-  const invoiceNumber =
-    data.invoiceNumber?.trim() ||
-    (await nextDocumentNumber("SI", (start, end) =>
-      prisma.salesInvoice.count({
-        where: {
-          organizationId: ctx.organizationId,
-          createdAt: { gte: start, lt: end },
-        },
-      }),
-    ));
+  const providedInvoiceNumber = data.invoiceNumber?.trim() || null;
 
-  const duplicate = await prisma.salesInvoice.findUnique({
-    where: {
-      organizationId_invoiceNumber: {
-        organizationId: ctx.organizationId,
-        invoiceNumber,
+  if (providedInvoiceNumber) {
+    const duplicate = await prisma.salesInvoice.findUnique({
+      where: {
+        organizationId_invoiceNumber: {
+          organizationId: ctx.organizationId,
+          invoiceNumber: providedInvoiceNumber,
+        },
       },
-    },
-    select: { id: true },
-  });
-  if (duplicate) throw new ConflictError(`Số hóa đơn "${invoiceNumber}" đã tồn tại`);
+      select: { id: true },
+    });
+    if (duplicate) throw new ConflictError(`Số hóa đơn "${providedInvoiceNumber}" đã tồn tại`);
+  }
 
   return prisma.$transaction(async (tx) => {
+    const invoiceNumber =
+      providedInvoiceNumber ??
+      (await nextDocumentNumber(tx, ctx.organizationId, "SI", (start, end) =>
+        tx.salesInvoice.count({
+          where: {
+            organizationId: ctx.organizationId,
+            createdAt: { gte: start, lt: end },
+          },
+        }),
+      ));
+
     const invoice = await tx.salesInvoice.create({
       data: {
         organizationId: ctx.organizationId,

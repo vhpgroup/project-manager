@@ -86,29 +86,33 @@ export async function createReceipt(ctx: AuthContext, input: ReceiptInput) {
   const receiptDate = parseDateInput(data.receiptDate);
   if (!receiptDate) throw new ValidationError("Ngày thu không hợp lệ");
 
-  const receiptNumber =
-    data.receiptNumber?.trim() ||
-    (await nextDocumentNumber("RC", (start, end) =>
-      prisma.receipt.count({
-        where: {
-          organizationId: ctx.organizationId,
-          createdAt: { gte: start, lt: end },
-        },
-      }),
-    ));
+  const providedReceiptNumber = data.receiptNumber?.trim() || null;
 
-  const duplicate = await prisma.receipt.findUnique({
-    where: {
-      organizationId_receiptNumber: {
-        organizationId: ctx.organizationId,
-        receiptNumber,
+  if (providedReceiptNumber) {
+    const duplicate = await prisma.receipt.findUnique({
+      where: {
+        organizationId_receiptNumber: {
+          organizationId: ctx.organizationId,
+          receiptNumber: providedReceiptNumber,
+        },
       },
-    },
-    select: { id: true },
-  });
-  if (duplicate) throw new ConflictError(`Số phiếu thu "${receiptNumber}" đã tồn tại`);
+      select: { id: true },
+    });
+    if (duplicate) throw new ConflictError(`Số phiếu thu "${providedReceiptNumber}" đã tồn tại`);
+  }
 
   return prisma.$transaction(async (tx) => {
+    const receiptNumber =
+      providedReceiptNumber ??
+      (await nextDocumentNumber(tx, ctx.organizationId, "RC", (start, end) =>
+        tx.receipt.count({
+          where: {
+            organizationId: ctx.organizationId,
+            createdAt: { gte: start, lt: end },
+          },
+        }),
+      ));
+
     const receipt = await tx.receipt.create({
       data: {
         organizationId: ctx.organizationId,

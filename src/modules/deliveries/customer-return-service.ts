@@ -105,29 +105,33 @@ export async function createCustomerReturn(
   const returnDate = parseDateInput(data.returnDate);
   if (!returnDate) throw new ValidationError("Ngày không hợp lệ");
 
-  const returnNumber =
-    data.returnNumber?.trim() ||
-    (await nextDocumentNumber("CR", (start, end) =>
-      prisma.customerReturn.count({
-        where: {
-          organizationId: ctx.organizationId,
-          createdAt: { gte: start, lt: end },
-        },
-      }),
-    ));
+  const providedReturnNumber = data.returnNumber?.trim() || null;
 
-  const duplicate = await prisma.customerReturn.findUnique({
-    where: {
-      organizationId_returnNumber: {
-        organizationId: ctx.organizationId,
-        returnNumber,
+  if (providedReturnNumber) {
+    const duplicate = await prisma.customerReturn.findUnique({
+      where: {
+        organizationId_returnNumber: {
+          organizationId: ctx.organizationId,
+          returnNumber: providedReturnNumber,
+        },
       },
-    },
-    select: { id: true },
-  });
-  if (duplicate) throw new ConflictError(`Số phiếu "${returnNumber}" đã tồn tại`);
+      select: { id: true },
+    });
+    if (duplicate) throw new ConflictError(`Số phiếu "${providedReturnNumber}" đã tồn tại`);
+  }
 
   return prisma.$transaction(async (tx) => {
+    const returnNumber =
+      providedReturnNumber ??
+      (await nextDocumentNumber(tx, ctx.organizationId, "CR", (start, end) =>
+        tx.customerReturn.count({
+          where: {
+            organizationId: ctx.organizationId,
+            createdAt: { gte: start, lt: end },
+          },
+        }),
+      ));
+
     const customerReturn = await tx.customerReturn.create({
       data: {
         organizationId: ctx.organizationId,
